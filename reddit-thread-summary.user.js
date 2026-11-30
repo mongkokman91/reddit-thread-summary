@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Reddit Thread Summary
 // @namespace    https://github.com/mongkokman91/reddit-thread-summary
-// @version      1.1.24
+// @version      1.1.25
 // @description  AI TL;DR at the top of a Reddit thread, plus a short AI recap under posts in feeds.
 // @author       mongkokman91
 // @license      MIT
@@ -1380,7 +1380,10 @@
 
   // Page fetch sends the logged-in cookies. GM_xmlhttpRequest on Android often
   // does not, and Reddit answers 403. Same URL via GM, then old.reddit.com.
+  var recapRedditRetryAt = 0;
+
   async function fetchRedditJson(path, kind, meta) {
+    if (kind === 'feed' && Date.now() < recapRedditRetryAt) throw redditHttpError(429, kind, meta);
     var origin = pageOrigin();
     var same = origin + path;
     var attempts = [
@@ -1410,6 +1413,11 @@
           });
         }
         if (res.status === 200 && looksLikeJson(res.responseText)) return parseJsonBody(res, kind, meta);
+        if (res.status === 429 && kind === 'feed') {
+          recapRedditRetryAt = Date.now() + 60000;
+          last = redditHttpError(429, kind, meta);
+          break;
+        }
         if (res.status === 404) {
           last = redditHttpError(404, kind, meta);
           break;
@@ -2707,18 +2715,19 @@
         delete feedQueued[item.postId];
         return;
       }
+      function retryRecap() {
+        if (feedQueued[item.postId] || !item.card || !item.card.isConnected) return;
+        item.attempts = 0;
+        item.quiet = false;
+        feedQueued[item.postId] = true;
+        feedQueue.push(item);
+        pumpFeed();
+      }
       var settled = false;
       var feedTimer = setTimeout(function () {
         if (settled) return;
         var lateBox = ensureItemBox(item);
-        showFeedError(lateBox, 'The summary took too long. Try again.', function () {
-          delete feedQueued[item.postId];
-          item.attempts = 0;
-          item.quiet = false;
-          feedQueued[item.postId] = true;
-          feedQueue.push(item);
-          pumpFeed();
-        });
+        showFeedError(lateBox, 'The summary took too long. Try again.', retryRecap);
       }, SUMMARY_TIMEOUT_MS);
       try {
       var thread;
@@ -2727,7 +2736,7 @@
       } catch (err) {
         if (!err || err.type !== 'reddit') throw err;
         var unavailableBox = ensureItemBox(item);
-        if (unavailableBox) fillFeedBox(unavailableBox, { markdown: 'Reddit didn’t make the discussion available on this page.' });
+        if (unavailableBox) showFeedError(unavailableBox, err.message, retryRecap);
         delete feedQueued[item.postId];
         return;
       }
