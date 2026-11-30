@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Reddit Thread Summary
 // @namespace    https://github.com/mongkokman91/reddit-thread-summary
-// @version      1.1.21
+// @version      1.1.22
 // @description  AI TL;DR at the top of a Reddit thread, plus a short AI recap under posts in feeds.
 // @author       mongkokman91
 // @license      MIT
@@ -330,7 +330,7 @@
     '.rts-feed code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.92em; background: var(--rts-chip); padding: 0 3px; border-radius: 4px; }',
     '.rts-feed a { color: var(--rts-link); }',
     '.rts-feed button:focus-visible { outline: 2px solid var(--rts-accent); outline-offset: 2px; }',
-    'html.rts-no-infinite faceplate-partial[slot="load-after"],',
+    // The same slot can contain the initial feed. Hide only JS-confirmed pagination.
     'html.rts-no-infinite .rts-feed-sentinel { display: none !important; }',
     '.rts-load-more {',
     '  display: block; box-sizing: border-box; width: calc(100% - 16px); max-width: 100%;',
