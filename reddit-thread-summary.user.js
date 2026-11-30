@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Reddit Thread Summary
 // @namespace    https://github.com/mongkokman91/reddit-thread-summary
-// @version      1.1.20
+// @version      1.1.21
 // @description  AI TL;DR at the top of a Reddit thread, plus a short AI recap under posts in feeds.
 // @author       mongkokman91
 // @license      MIT
@@ -2429,6 +2429,8 @@
     if (!card.querySelectorAll) return false;
     // Ignore a pinned reply, or a nested crosspost's badge.
     return Array.prototype.some.call(card.querySelectorAll(PINNED_BADGE), function (badge) {
+      // Reddit renders a hidden stickied-status icon on ordinary feed posts.
+      if (badge.closest('[hidden], .hidden, [aria-hidden="true"]')) return false;
       var owner = badge.closest(PINNABLE_CARD + ', shreddit-comment, .thing.comment');
       return !owner || owner === card || (card.__rtsSearchResult && card.contains(owner) &&
         !owner.matches('shreddit-comment, .thing.comment') && cardPostId(owner) === cardPostId(card));
