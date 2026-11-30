@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Reddit Thread Summary
 // @namespace    https://github.com/mongkokman91/reddit-thread-summary
-// @version      1.1.18
+// @version      1.1.19
 // @description  AI TL;DR at the top of a Reddit thread, plus a short AI recap under posts in feeds.
 // @author       mongkokman91
 // @license      MIT
@@ -1138,10 +1138,12 @@
         html += '<p class="rts-kicker">' + renderInline(escapeHtml(line)) + '</p>';
         return;
       }
+      var atxHeading = line.match(/^#{1,6}[ \t]+(.+)$/);
       var heading = line.match(/^\*\*([^*]+)\*\*:?$/);
-      if (heading) {
+      if (atxHeading || heading) {
         flushParagraph();
-        html += '<h3>' + renderInline(escapeHtml(heading[1])) + '</h3>';
+        var title = atxHeading ? atxHeading[1].replace(/[ \t]+#+$/, '').trim() : heading[1];
+        html += '<h3>' + renderInline(escapeHtml(title)) + '</h3>';
         return;
       }
       paragraph.push(line);
