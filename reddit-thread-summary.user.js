@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Reddit Thread Summary
 // @namespace    https://github.com/mongkokman91/reddit-thread-summary
-// @version      1.1.10
+// @version      1.1.11
 // @description  AI TL;DR at the top of a Reddit thread, plus a short AI recap under posts in feeds.
 // @author       mongkokman91
 // @license      MIT
@@ -72,6 +72,7 @@
   var KEY_FEED_ON = 'rts.feedOn';
   var KEY_FEED_MODEL = 'rts.feedModel';
   var KEY_FEED_INDEX = 'rts.feedIndex';
+  var KEY_HOME_DIGEST_ON = 'rts.homeDigestOn';
   var KEY_DIGEST_ON = 'rts.digestOn';
   var KEY_MULTI_DIGEST_ON = 'rts.multiDigestOn';
   var KEY_DIGEST_COLLAPSED = 'rts.digestCollapsed';
@@ -738,6 +739,7 @@
       score: post.score || 0,
       commentCount: commentCount,
       postType: postTypeOf(post),
+      pinned: isPinnedPostData(post),
       linkUrl: post.is_self ? '' : (post.url || ''),
       flair: post.link_flair_text ? oneLine(post.link_flair_text, 80) : '',
       poll: poll,
@@ -2182,6 +2184,7 @@
     });
     addMenu((feedEnabled() ? '✓ ' : '') + 'Feed recaps', toggleFeedRecaps);
     addMenu((digestEnabled() ? '✓ ' : '') + 'Subreddit digest', toggleDigest);
+    addMenu((homeDigestEnabled() ? '✓ ' : '') + 'Home feed digest', toggleHomeDigest);
     addMenu((multiDigestEnabled() ? '✓ ' : '') + 'Digest on custom feeds', toggleMultiDigest);
     addMenu((infiniteScrollDisabled() ? '✓ ' : '') + 'Disable infinite scroll', toggleInfiniteScroll);
     addMenu('Set feed model (' + getFeedModel() + ')', function () {
@@ -2303,10 +2306,11 @@
     } catch (err) { return null; }
   }
 
-  function searchResultCards(doc, href) {
+  function searchResultCards(doc, href, includePinned) {
     if (!doc || !doc.querySelectorAll) return [];
     var scope = doc.querySelector('main, [role="main"], #main-content, .search-result-listing, #siteTable') || doc.body || doc;
     var candidates = scope.querySelectorAll(SEARCH_LINK);
+    var pinnedIds = includePinned ? null : collectPinnedPostIds(doc);
     var best = Object.create(null);
     var order = [];
     for (var i = 0; i < candidates.length; i++) {
@@ -2348,6 +2352,7 @@
       }
       if (isPromotedCard(row)) return;
       row.__rtsSearchResult = result;
+      if (!includePinned && isPinnedCard(row, pinnedIds)) return;
       rows.push(row);
     });
     return rows;
@@ -2390,6 +2395,56 @@
     }
     if (el.closest && el.closest('shreddit-ad')) return true;
     return false;
+  }
+
+  // Reddit exposes sticky status in listing JSON, on post cards, or in the
+  // Community Highlights shelf. A highlighted post can also appear as a
+  // separate, unmarked card in the feed.
+  var HIGHLIGHT_SHELF = 'shreddit-community-highlights, shreddit-subreddit-community-highlights, ' +
+    '[data-testid="community-highlights"], [aria-label="Community highlights" i]';
+  var PINNED_FLAG = '.stickied, .pinned, [stickied]:not([stickied="false"]):not([stickied="0"]), ' +
+    '[pinned]:not([pinned="false"]):not([pinned="0"]), ' +
+    '[is-pinned]:not([is-pinned="false"]):not([is-pinned="0"]), ' +
+    '[is-sticky]:not([is-sticky="false"]):not([is-sticky="0"])';
+  var PINNED_BADGE = '[aria-label="Pinned post" i], [title="Pinned post" i], ' +
+    '[aria-label="Stickied post" i], [title="Stickied post" i], ' +
+    '[data-testid="post-pinned-icon"], [data-testid="post-sticky-icon"]';
+
+  function isPinnedPostData(post) {
+    return !!post && (post.stickied === true || post.pinned === true || post.is_pinned === true);
+  }
+
+  function isPinnedCard(card, pinnedIds) {
+    if (!card) return false;
+    if (pinnedIds && pinnedIds[cardPostId(card)]) return true;
+    if (card.closest && card.closest(HIGHLIGHT_SHELF)) return true;
+    if (card.matches && card.matches(PINNED_FLAG + ', ' + PINNED_BADGE)) return true;
+    if (!card.querySelectorAll) return false;
+    // Ignore a pinned reply, or a nested crosspost's badge.
+    return Array.prototype.some.call(card.querySelectorAll(PINNED_BADGE), function (badge) {
+      var owner = badge.closest('shreddit-post, .thing.link, .search-result-link, shreddit-comment, .thing.comment');
+      return !owner || owner === card || (card.__rtsSearchResult && card.contains(owner) &&
+        !owner.matches('shreddit-comment, .thing.comment') && cardPostId(owner) === cardPostId(card));
+    });
+  }
+
+  function collectPinnedPostIds(doc) {
+    var ids = Object.create(null);
+    if (!doc || !doc.querySelectorAll) return ids;
+    Array.prototype.forEach.call(doc.querySelectorAll(HIGHLIGHT_SHELF), function (shelf) {
+      Array.prototype.forEach.call(shelf.querySelectorAll('shreddit-post, a[href*="/comments/"]'), function (el) {
+        var link = el.matches('a') ? searchPostLink(el, 'https://www.reddit.com/') : null;
+        var id = el.matches('a') ? (link && link.id) : cardPostId(el);
+        if (id) ids[id] = true;
+      });
+    });
+    Array.prototype.forEach.call(doc.querySelectorAll('shreddit-post, .thing.link, .search-result-link'), function (card) {
+      if (isPinnedCard(card)) {
+        var id = cardPostId(card);
+        if (id) ids[id] = true;
+      }
+    });
+    return ids;
   }
 
   function nextGeminiTime(now, notBefore, gap) {
@@ -2580,8 +2635,17 @@
     }, delay || 0);
   }
 
+  function skipPinnedFeedItem(item) {
+    if (item.box && item.box.isConnected) item.box.remove();
+    delete feedQueued[item.postId];
+  }
+
   async function processFeedItem(item) {
     try {
+      if (item && isPinnedCard(item.card)) {
+        skipPinnedFeedItem(item);
+        return;
+      }
       if (!feedEnabled() || !item || !item.href) {
         if (item && item.box) showFeedError(item.box, 'Couldn\'t find this post.');
         if (item) delete feedQueued[item.postId];
@@ -2613,6 +2677,10 @@
       try {
       var thread = await fetchThread(item.href, true);
       if (!feedEnabled()) return;
+      if (thread.pinned || isPinnedCard(item.card)) {
+        skipPinnedFeedItem(item);
+        return;
+      }
       thread = await useOriginalThread(thread, true);
       if (!feedEnabled()) return;
       if (item.search && !thread.commentCount) {
@@ -2704,7 +2772,7 @@
   function onCardVisible(card) {
     if (!feedEnabled() || !card || typeof document === 'undefined') return;
     var id = cardPostId(card);
-    if (!id || isPromotedCard(card)) return;
+    if (!id || isPromotedCard(card) || isPinnedCard(card, collectPinnedPostIds(document))) return;
     var href = '';
     try { href = location.href; } catch (err) { href = ''; }
     if (threadIdFromUrl(href) === id) return;
@@ -2783,8 +2851,10 @@
     if (/\/search\/?$/i.test(location.pathname) && (!info || info.kind !== 'search')) return;
     var cards = info && info.kind === 'search' ? searchResultCards(document, location.href)
       : document.querySelectorAll('shreddit-post, div.thing.link, div.search-result-link');
+    var pinnedIds = collectPinnedPostIds(document);
     for (var i = 0; i < cards.length; i++) {
       var card = cards[i];
+      if (isPinnedCard(card, pinnedIds)) continue;
       if (card.getAttribute('data-rts-watched') === '1') continue;
       if (isPromotedCard(card)) {
         card.setAttribute('data-rts-watched', '1');
@@ -3008,6 +3078,12 @@
   ].join('\n');
   var digestToken = 0;
   var searchDigestBox = null;
+  var homeDigestBox = null;
+
+  function homeDigestEnabled() {
+    var value = gmGet(KEY_HOME_DIGEST_ON, true);
+    return value !== false && value !== 'false';
+  }
 
   function digestEnabled() {
     var value = gmGet(KEY_DIGEST_ON, true);
@@ -3042,6 +3118,9 @@
       var url = new URL(href);
       if (!HOSTS[url.hostname]) return null;
       if (/\/comments\//i.test(url.pathname)) return null;
+      if (url.pathname === '/' || /^\/home\/?$/i.test(url.pathname)) {
+        return { kind: 'home', sub: 'Home', host: url.hostname, sort: sortFromUrl(url).sort, t: '' };
+      }
       var search = url.pathname.match(/^\/(?:r\/([a-z0-9_]+)\/)?search\/?$/i);
       if (search) {
         var query = (url.searchParams.get('q') || '').trim();
@@ -3089,14 +3168,15 @@
   }
 
   function digestCacheKey(info) {
-    if (info.kind === 'search') return 'rts.digest.search.v3.' + encodeURIComponent(JSON.stringify([info.sub.toLowerCase(), info.query, info.sort, info.t, info.scope]));
+    if (info.kind === 'home') return 'rts.digest.home.v1.' + info.host + '.' + info.sort;
+    if (info.kind === 'search') return 'rts.digest.search.v4.' + encodeURIComponent(JSON.stringify([info.sub.toLowerCase(), info.query, info.sort, info.t, info.scope]));
     var id = info.sub.toLowerCase();
     if (info.kind === 'user-multi') id = 'multi.' + info.user.toLowerCase() + '.' + info.name.toLowerCase();
     else if (info.kind === 'me-multi') id = 'multi.me.' + info.name.toLowerCase();
     else if (info.kind === 'combined') {
       id = 'multi.r.' + info.parts.map(function (part) { return part.toLowerCase(); }).join('+');
     }
-    return 'rts.digest.brief.v1.' + id + '.' + info.sort + '.' + (info.t || '-');
+    return 'rts.digest.brief.v2.' + id + '.' + info.sort + '.' + (info.t || '-');
   }
 
   function readDigestCache(key) {
@@ -3129,14 +3209,16 @@
     gmSet(KEY_DIGEST_INDEX, kept);
   }
 
-  function parseSubredditListing(payload) {
+  function parseSubredditListing(payload, pinnedIds) {
     var children = payload && payload.data && payload.data.children ? payload.data.children : [];
     var posts = [];
     children.forEach(function (child) {
       if (!child || child.kind !== 't3' || !child.data || child.data.promoted) return;
       var data = child.data;
+      var id = String(data.id || '').replace(/^t3_/i, '').toLowerCase();
+      if (isPinnedPostData(data) || (pinnedIds && pinnedIds[id])) return;
       posts.push({
-        id: String(data.id || '').replace(/^t3_/i, '').toLowerCase(),
+        id: id,
         title: oneLine(data.title || '', 160),
         selftext: oneLine(data.selftext || '', 220),
         score: data.score || 0,
@@ -3154,7 +3236,8 @@
     var windowName = sortName === info.sort ? info.t : '';
     var lines = [
       info.kind === 'search' ? 'Matching search posts' + (info.sub ? ' in r/' + info.sub : '') :
-        (info.feedName ? 'Custom feed: ' + info.feedName : 'Subreddit: r/' + info.sub),
+        (info.kind === 'home' ? 'Personalized Reddit Home feed (sample of posts loaded on the page)' :
+          (info.feedName ? 'Custom feed: ' + info.feedName : 'Subreddit: r/' + info.sub)),
       'Sort: ' + sortName + (windowName ? ' (' + windowName + ')' : ''),
       ''
     ];
@@ -3221,14 +3304,31 @@
     return match ? parseInt(match[0], 10) : 0;
   }
 
-  function scrapeDigestPosts(doc) {
+  function homeFeedRoot(doc) {
+    return doc && doc.querySelector && (doc.querySelector('main shreddit-feed, [role="main"] shreddit-feed, #siteTable') ||
+      doc.querySelector('shreddit-feed') || doc.querySelector('main, [role="main"], #main-content'));
+  }
+
+  function scrapeHomePosts(doc) {
+    var root = homeFeedRoot(doc);
+    return root ? scrapeDigestPosts(doc, root) : [];
+  }
+
+  function scrapeDigestPosts(doc, root) {
     if (!doc || !doc.querySelectorAll) return [];
-    var nodes = doc.querySelectorAll('shreddit-post');
-    if (!nodes.length) nodes = doc.querySelectorAll('#siteTable .thing.link, .linklisting .thing.link, .thing.link');
+    var scope = root || doc;
+    var nodes = scope.querySelectorAll('shreddit-post');
+    if (!nodes.length) nodes = scope.querySelectorAll('.thing.link');
+    var seen = Object.create(null);
     var posts = [];
+    var pinnedIds = collectPinnedPostIds(doc);
     for (var i = 0; i < nodes.length && posts.length < DIGEST_POSTS; i++) {
       var el = nodes[i];
-      if (isPromotedCard(el)) continue;
+      if (isPromotedCard(el) || isPinnedCard(el, pinnedIds)) continue;
+      if (root && el.closest('aside, nav, shreddit-comments-page, [role="complementary"]')) continue;
+      if (root && el.parentElement && el.parentElement.closest('shreddit-post, .thing.link')) continue;
+      var id = cardPostId(el);
+      if (root && (!id || seen[id])) continue;
       var title = el.getAttribute ? (el.getAttribute('post-title') || '') : '';
       if (!title && el.querySelector) {
         var titleLink = el.querySelector('a.title, a.search-title, [slot="title"]');
@@ -3240,10 +3340,12 @@
         permalink = link ? (link.getAttribute('href') || '') : '';
       }
       if (!title && !permalink) continue;
+      seen[id] = true;
+      var body = root && el.querySelector('[slot="text-body"], [data-testid="post-content"], .usertext-body .md');
       posts.push({
-        id: cardPostId(el),
+        id: id,
         title: oneLine(title, 160) || '(untitled)',
-        selftext: '',
+        selftext: body ? oneLine(body.textContent || '', 220) : '',
         score: scoreFromCard(el),
         comments: commentCountFromCard(el) || 0,
         flair: flairFromCard(el),
@@ -3270,7 +3372,7 @@
 
   async function loadDigestListing(info) {
     var payload = await fetchRedditJson(listingPath(info), 'digest', { sub: info.sub, feedName: info.feedName });
-    return parseSubredditListing(payload);
+    return parseSubredditListing(payload, collectPinnedPostIds(typeof document !== 'undefined' ? document : null));
   }
 
   var SEARCH_WINDOW_MS = { hour: 3600000, day: 86400000, week: 604800000,
@@ -3402,6 +3504,10 @@
         var json = parseJsonBody(res, 'digest', {});
         var data = json[0] && json[0].data && json[0].data.children && json[0].data.children[0];
         if (!data || !data.data || String(data.data.id || '').toLowerCase() !== threadIdFromUrl(url.href)) return;
+        if (isPinnedPostData(data.data)) {
+          post.pinned = true;
+          return;
+        }
         var thread = parseThread(json);
         if (data.data.selftext) post.selftext = oneLine(data.data.selftext, 720);
         post.commentsText = String(thread.commentsText || '').split('\n').filter(function (line) {
@@ -3430,8 +3536,14 @@
   }
 
   function findDigestAnchor(doc, info) {
+    if (info && info.kind === 'home') {
+      var root = homeFeedRoot(doc);
+      if (!root) return null;
+      var homeAnchor = root.matches('shreddit-feed, #siteTable') ? root : root.querySelector('shreddit-post, .thing.link');
+      return homeAnchor && homeAnchor.parentElement ? { position: 'before', node: homeAnchor } : null;
+    }
     if (info && info.kind === 'search') {
-      var first = searchResultCards(doc, location.href)[0];
+      var first = searchResultCards(doc, location.href, true)[0];
       if (!first || !first.parentElement) return null;
       // Keep the digest outside the result list when there is a clear list
       // boundary. Reddit may replace the result rows during hydration.
@@ -3518,6 +3630,7 @@
       box.addEventListener(type, keep, false);
     });
     function toggle() {
+      if (box.dataset.kind === 'home') return;
       var next = box.getAttribute('data-collapsed') !== 'true';
       gmSet(KEY_DIGEST_COLLAPSED, next);
       applyDigestCollapsed(box, next);
@@ -3548,6 +3661,7 @@
   }
 
   function digestHeading(info) {
+    if (info && info.kind === 'home') return 'AI digest of your Home feed';
     if (info && info.kind === 'search') return 'AI digest of search results' + (info.sub ? ' in r/' + info.sub : '');
     var name = (info && info.sort) || 'best';
     var label = name.charAt(0).toUpperCase() + name.slice(1);
@@ -3614,8 +3728,18 @@
     box.dataset.key = keyName;
     var title = box.querySelector('.rts-title');
     if (title) title.textContent = digestHeading(info);
+    var home = info.kind === 'home';
+    var homePosts = home ? (info.homePosts || scrapeHomePosts(document)) : null;
+    if (home && !homePosts.length) {
+      showDigestStatus(box, 'Waiting for posts in your Home feed…');
+      box.dataset.state = 'waiting-for-home';
+      return;
+    }
+    // A cached Home digest must match the sampled posts. Scrolling doesn't
+    // start another digest; use the refresh control to sample again.
+    var storageKey = home ? keyName + '.' + homePosts.map(function (post) { return post.id; }).join(',') : keyName;
     if (!force) {
-      var cached = readDigestCache(keyName);
+      var cached = readDigestCache(storageKey);
       if (cached && my === digestToken) {
         if (!cached.sub) cached.sub = info.sub;
         if (!cached.sort) cached.sort = info.sort;
@@ -3623,7 +3747,7 @@
         return;
       }
     }
-    showDigestStatus(box, info.kind === 'search' ? 'Reading search results…' : 'Reading r/' + info.sub + '…');
+    showDigestStatus(box, home ? 'Reading your Home feed…' : (info.kind === 'search' ? 'Reading search results…' : 'Reading r/' + info.sub + '…'));
     var alive = true;
     var timer = setTimeout(function () {
       if (!alive || box.dataset.key !== keyName) return;
@@ -3631,9 +3755,9 @@
       showDigestError(box, 'The digest took too long. Try again.');
     }, SUMMARY_TIMEOUT_MS);
     try {
-      var posts = info.kind === 'search' ? await fetchDigestPosts(info) : null;
+      var posts = home ? homePosts : (info.kind === 'search' ? await fetchDigestPosts(info) : null);
       if (!alive || my !== digestToken) return;
-      if (posts && !posts.length) {
+      if (info.kind === 'search' && posts && !posts.length) {
         showDigestStatus(box, 'Waiting for results with dates within this filter…');
         box.dataset.state = 'waiting-for-dates';
         return;
@@ -3656,6 +3780,11 @@
       showDigestStatus(box, 'Reading a sample of posts and replies…');
       await enrichDigestPosts(posts, function () { return alive && my === digestToken; });
       if (!alive || my !== digestToken) return;
+      posts = posts.filter(function (post) { return !post.pinned; });
+      if (!posts.length) {
+        showDigestError(box, 'No unpinned posts to digest.');
+        return;
+      }
       var evidenceCount = posts.filter(hasDigestEvidence).length;
       if (!evidenceCount) {
         showDigest(box, { markdown: 'I could see the headlines, but couldn’t read enough of the posts or replies to draw an evidence-backed conclusion. Use the refresh button to try again.' });
@@ -3693,7 +3822,7 @@
         listingCount: posts.length,
         feedName: info.feedName || ''
       };
-      writeDigestCache(keyName, rec);
+      writeDigestCache(storageKey, rec);
       if (!alive || my !== digestToken) return;
       showDigest(box, rec);
     } catch (err) {
@@ -3710,18 +3839,26 @@
     var info = subredditFeed(location.href);
     var existing = document.getElementById('rts-digest');
     var search = info && info.kind === 'search';
+    var home = info && info.kind === 'home';
+    if (!home && homeDigestBox) {
+      digestToken++;
+      homeDigestBox.remove();
+      if (existing === homeDigestBox) existing = null;
+      homeDigestBox = null;
+    }
     if (!search && searchDigestBox) {
       digestToken++;
       searchDigestBox.remove();
       if (existing === searchDigestBox) existing = null;
       searchDigestBox = null;
     }
-    var allowed = info && (info.feedName ? multiDigestEnabled() : digestEnabled());
+    var allowed = info && (home ? homeDigestEnabled() : (info.feedName ? multiDigestEnabled() : digestEnabled()));
     if (!allowed) {
-      if (existing || searchDigestBox) {
+      if (existing || searchDigestBox || homeDigestBox) {
         digestToken++;
         if (existing) existing.remove();
         searchDigestBox = null;
+        homeDigestBox = null;
       }
       return;
     }
@@ -3732,16 +3869,33 @@
     }
     // Preserve both the rendered digest and its in-flight request if Reddit
     // briefly removes the mounted card while rebuilding the result list.
-    var box = existing || (search && searchDigestBox) || buildDigestBox();
+    var box = existing || (search && searchDigestBox) || (home && homeDigestBox) || buildDigestBox();
     if (search) searchDigestBox = box;
+    if (home) homeDigestBox = box;
+    if (box.dataset.kind !== info.kind) {
+      box.dataset.kind = info.kind;
+      box.setAttribute('aria-label', home ? 'Home feed digest' : 'Subreddit digest');
+      box.querySelector('.rts-badge').textContent = home ? 'Home digest' : 'Subreddit digest';
+      box.querySelector('.rts-digest-collapse').hidden = !!home;
+      applyDigestCollapsed(box, !home && gmGet(KEY_DIGEST_COLLAPSED, false) === true);
+    }
     placeDigestBox(box, anchor);
     applyTheme(box);
     var key = digestCacheKey(info);
     if (!force && box.dataset.key === key && box.dataset.state) {
-      if (box.dataset.state !== 'waiting-for-dates' ||
+      if (home && box.dataset.state === 'waiting-for-home') {
+        info.homePosts = scrapeHomePosts(document);
+        if (!info.homePosts.length) return;
+      } else if (box.dataset.state !== 'waiting-for-dates' ||
           !searchDigestPosts(info, document, location.href, Date.now()).length) return;
     }
     runDigest(info, box, !!force);
+  }
+
+  function toggleHomeDigest() {
+    gmSet(KEY_HOME_DIGEST_ON, !homeDigestEnabled());
+    registerMenus();
+    syncDigest(false);
   }
 
   function toggleDigest() {
@@ -3886,6 +4040,8 @@
       cardPostId: cardPostId,
       cardPermalink: cardPermalink,
       searchResultCards: searchResultCards,
+      isPinnedCard: isPinnedCard,
+      collectPinnedPostIds: collectPinnedPostIds,
       nextGeminiTime: nextGeminiTime,
       readFeedCache: readFeedCache,
       writeFeedCache: writeFeedCache,
@@ -3907,6 +4063,9 @@
       fetchRedditJson: fetchRedditJson,
       redditHttpError: redditHttpError,
       scrapeDigestPosts: scrapeDigestPosts,
+      scrapeHomePosts: scrapeHomePosts,
+      syncDigest: syncDigest,
+      onCardVisible: onCardVisible,
       subredditFeed: subredditFeed,
       listingPath: listingPath,
       digestCacheKey: digestCacheKey,
