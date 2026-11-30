@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Reddit Thread Summary
 // @namespace    https://github.com/mongkokman91/reddit-thread-summary
-// @version      1.1.11
+// @version      1.1.12
 // @description  AI TL;DR at the top of a Reddit thread, plus a short AI recap under posts in feeds.
 // @author       mongkokman91
 // @license      MIT
@@ -3314,11 +3314,18 @@
     return root ? scrapeDigestPosts(doc, root) : [];
   }
 
-  function scrapeDigestPosts(doc, root) {
+  function scrapeSubredditPosts(doc, info) {
+    var root = homeFeedRoot(doc);
+    if (!root) return [];
+    return scrapeDigestPosts(doc, root, info.sub);
+  }
+
+  function scrapeDigestPosts(doc, root, subreddit) {
     if (!doc || !doc.querySelectorAll) return [];
     var scope = root || doc;
     var nodes = scope.querySelectorAll('shreddit-post');
     if (!nodes.length) nodes = scope.querySelectorAll('.thing.link');
+    if (!nodes.length && subreddit) nodes = scope.querySelectorAll('[data-testid="post-container"], article');
     var seen = Object.create(null);
     var posts = [];
     var pinnedIds = collectPinnedPostIds(doc);
@@ -3331,17 +3338,24 @@
       if (root && (!id || seen[id])) continue;
       var title = el.getAttribute ? (el.getAttribute('post-title') || '') : '';
       if (!title && el.querySelector) {
-        var titleLink = el.querySelector('a.title, a.search-title, [slot="title"]');
+        var titleLink = el.querySelector('a.title, a.search-title, [slot="title"], [data-testid="post-title"], h2, h3');
         title = titleLink ? titleLink.textContent || '' : '';
       }
       var permalink = el.getAttribute ? (el.getAttribute('permalink') || el.getAttribute('content-href') || '') : '';
       if (!permalink && el.querySelector) {
-        var link = el.querySelector('a.comments, a.title');
+        var link = el.querySelector('a.comments, a[href*="/comments/"]');
         permalink = link ? (link.getAttribute('href') || '') : '';
+      }
+      if (subreddit) {
+        var candidate;
+        try { candidate = new URL(permalink, 'https://www.reddit.com/'); } catch (err) { continue; }
+        var own = candidate.pathname.match(/^\/r\/([^/]+)\/comments\/([a-z0-9]+)(?:\/[^/]+)?\/?$/i);
+        if (!HOSTS[candidate.hostname] || !own || subreddit.toLowerCase() !== own[1].toLowerCase() ||
+            own[2].toLowerCase() !== id) continue;
       }
       if (!title && !permalink) continue;
       seen[id] = true;
-      var body = root && el.querySelector('[slot="text-body"], [data-testid="post-content"], .usertext-body .md');
+      var body = root && el.querySelector('[slot="text-body"], [data-testid="post-content"], .usertext-body .md, shreddit-post-text-body');
       posts.push({
         id: id,
         title: oneLine(title, 160) || '(untitled)',
@@ -3430,11 +3444,19 @@
     }
     var posts = [];
     var usedSort = info.sort;
+    var subreddit = info.kind === 'subreddit';
+    var doc = typeof document === 'undefined' ? null : document;
+    if (info.renderedPosts) return info.renderedPosts;
     var loadError = null;
     try {
       posts = await loadDigestListing(info);
     } catch (err) {
       loadError = err;
+      if (subreddit) {
+        // Keep the user's sort: when the listing endpoint is blocked, read
+        // the browser-rendered feed before trying a different sort or host.
+        return scrapeSubredditPosts(doc, info);
+      }
       if (info.sort === 'best') {
         try {
           posts = await loadDigestListing({
@@ -3456,14 +3478,15 @@
       }
     }
     if (!posts || !posts.length) {
-      var scraped = scrapeDigestPosts(typeof document !== 'undefined' ? document : null);
+      var scraped = subreddit ? scrapeSubredditPosts(doc, info) : scrapeDigestPosts(doc);
       if (scraped.length) {
         posts = scraped;
         usedSort = info.sort;
       }
     }
     if (!posts || !posts.length) {
-        var failed = new Error("Couldn't load " + (info.feedName ? 'your ' + info.feedName + ' feed' : 'r/' + info.sub) + "'s post list" +
+      if (subreddit) return [];
+      var failed = new Error("Couldn't load " + (info.feedName ? 'your ' + info.feedName + ' feed' : 'r/' + info.sub) + "'s post list" +
           (loadError && loadError.status ? ' (HTTP ' + loadError.status + ')' : '') + '.');
       failed.status = loadError && loadError.status;
       failed.type = 'reddit';
@@ -3774,6 +3797,11 @@
       if (!posts) posts = await fetchDigestPosts(info);
       if (!alive || my !== digestToken) return;
       if (!posts.length) {
+        if (info.kind === 'subreddit') {
+          showDigestStatus(box, 'No unpinned posts are available yet. The digest will start when they appear in the feed.');
+          box.dataset.state = 'waiting-for-posts';
+          return;
+        }
         showDigestError(box, 'This listing has no posts to digest.');
         return;
       }
@@ -3886,6 +3914,9 @@
       if (home && box.dataset.state === 'waiting-for-home') {
         info.homePosts = scrapeHomePosts(document);
         if (!info.homePosts.length) return;
+      } else if (info.kind === 'subreddit' && box.dataset.state === 'waiting-for-posts') {
+        info.renderedPosts = scrapeSubredditPosts(document, info);
+        if (!info.renderedPosts.length) return;
       } else if (box.dataset.state !== 'waiting-for-dates' ||
           !searchDigestPosts(info, document, location.href, Date.now()).length) return;
     }
