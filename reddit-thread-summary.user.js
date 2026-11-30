@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Reddit Thread Summary
 // @namespace    https://github.com/mongkokman91/reddit-thread-summary
-// @version      1.1.19
+// @version      1.1.20
 // @description  AI TL;DR at the top of a Reddit thread, plus a short AI recap under posts in feeds.
 // @author       mongkokman91
 // @license      MIT
@@ -2940,9 +2940,24 @@
     if (isOldReddit()) return false;
     var src = el.getAttribute('src') || '';
     if (/comment/i.test(src)) return false;
-    if (el.closest && el.closest('shreddit-comment-tree, shreddit-comment')) return false;
+    if (el.closest && el.closest('shreddit-comment-tree, shreddit-comment, #right-sidebar-container, #right-sidebar-contents, #left-sidebar-container, aside, [role="complementary"]')) return false;
+    // A hydrated partial can contain the actual post list, not just its loader.
+    if (el.querySelector && el.querySelector('shreddit-post, [data-testid="post-container"], .thing.link')) return false;
     if ((el.getAttribute('slot') || '') === 'load-after') return true;
     return /\/svc\/shreddit\/(?:community-more-posts|feeds)\//i.test(src);
+  }
+
+  function shouldPauseFeedSentinel(el) {
+    if (!isFeedSentinel(el)) return false;
+    if (!el.closest || typeof document === 'undefined') return true;
+    var feed = el.closest('shreddit-feed, #main-content, main, [role="main"]');
+    if (!feed) return true;
+    var ids = collectPinnedPostIds(document);
+    // Allow Reddit to bootstrap its first page when the feed is empty or all
+    // currently mounted cards are highlights, ads, or pinned duplicates.
+    return Array.prototype.some.call(feed.querySelectorAll('shreddit-post, [data-testid="post-container"]'), function (post) {
+      return !isPromotedCard(post) && !isPinnedCard(post, ids);
+    });
   }
 
   function installSentinelGuard() {
@@ -2955,7 +2970,7 @@
           return;
         }
         callback(entries.map(function (entry) {
-          if (!isFeedSentinel(entry.target)) return entry;
+          if (!shouldPauseFeedSentinel(entry.target)) return entry;
           return {
             isIntersecting: false,
             intersectionRatio: 0,
@@ -2983,7 +2998,14 @@
     var buttons = document.querySelectorAll('.rts-load-more');
     for (var i = 0; i < buttons.length; i++) buttons[i].remove();
     var marked = document.querySelectorAll('.rts-feed-sentinel');
-    for (var j = 0; j < marked.length; j++) marked[j].classList.remove('rts-feed-sentinel');
+    for (var j = 0; j < marked.length; j++) unmarkFeedSentinel(marked[j]);
+  }
+
+  function unmarkFeedSentinel(node) {
+    node.classList.remove('rts-feed-sentinel');
+    if (node.getAttribute('data-rts-restore-lazy') !== '1') return;
+    node.removeAttribute('data-rts-restore-lazy');
+    if (node.getAttribute('loading') === 'action') node.setAttribute('loading', 'lazy');
   }
 
   function loadMorePosts(sentinel, button) {
@@ -3051,9 +3073,13 @@
     var partials = document.querySelectorAll('faceplate-partial');
     var live = [];
     for (var i = 0; i < partials.length; i++) {
-      if (!isFeedSentinel(partials[i])) continue;
+      if (!shouldPauseFeedSentinel(partials[i])) {
+        if (partials[i].classList.contains('rts-feed-sentinel')) unmarkFeedSentinel(partials[i]);
+        continue;
+      }
       partials[i].classList.add('rts-feed-sentinel');
       if ((partials[i].getAttribute('loading') || '') === 'lazy') {
+        partials[i].setAttribute('data-rts-restore-lazy', '1');
         partials[i].setAttribute('loading', 'action');
       }
       live.push(partials[i]);
