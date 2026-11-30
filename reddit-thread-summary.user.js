@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Reddit Thread Summary
 // @namespace    https://github.com/mongkokman91/reddit-thread-summary
-// @version      1.1.23
+// @version      1.1.24
 // @description  AI TL;DR at the top of a Reddit thread, plus a short AI recap under posts in feeds.
 // @author       mongkokman91
 // @license      MIT
@@ -2320,7 +2320,7 @@
     var order = [];
     for (var i = 0; i < candidates.length; i++) {
       var link = candidates[i];
-      if (link.closest('.rts-feed, #rts-digest, aside, nav, shreddit-ad, [data-testid="search-comment"]')) continue;
+      if (link.closest('.rts-feed, #rts-digest, #interest-home-feed-main, aside, nav, shreddit-ad, [data-testid="search-comment"]')) continue;
       var info = searchPostLink(link, href);
       var title = oneLine(link.textContent || '', 160);
       if (!info || !title || parseCommentCount(title) != null) continue;
@@ -2477,7 +2477,7 @@
 
   function syncPinnedVisibility() {
     if (typeof document === 'undefined') return;
-    if (!hidePinnedEnabled() || isThreadUrl(location.href)) {
+    if (!hidePinnedEnabled() || isThreadUrl(location.href) || isSearchPage()) {
       Array.prototype.forEach.call(document.querySelectorAll('[data-rts-hide-pinned]'), function (node) {
         node.removeAttribute('data-rts-hide-pinned');
       });
@@ -2930,6 +2930,10 @@
     }
   }
 
+  function isSearchPage() {
+    return typeof location !== 'undefined' && /\/search\/?$/i.test(location.pathname);
+  }
+
   function infiniteScrollDisabled() {
     var value = gmGet(KEY_NO_INFINITE, true);
     return value !== false && value !== 'false';
@@ -2939,7 +2943,7 @@
   // scrolls into view. Old Reddit uses next/prev links, which we leave alone.
   function isFeedSentinel(el) {
     if (!el || !el.getAttribute || String(el.tagName || '').toUpperCase() !== 'FACEPLATE-PARTIAL') return false;
-    if (isOldReddit()) return false;
+    if (isOldReddit() || isSearchPage()) return false;
     var src = el.getAttribute('src') || '';
     if (/comment/i.test(src)) return false;
     if (el.closest && el.closest('shreddit-comment-tree, shreddit-comment, #right-sidebar-container, #right-sidebar-contents, #left-sidebar-container, aside, [role="complementary"]')) return false;
@@ -3066,7 +3070,7 @@
   function applyInfiniteScroll() {
     if (typeof document === 'undefined' || !document.documentElement) return;
     var root = document.documentElement;
-    if (isOldReddit() || !infiniteScrollDisabled()) {
+    if (isOldReddit() || isSearchPage() || !infiniteScrollDisabled()) {
       root.classList.remove('rts-no-infinite');
       removeLoadMoreButtons();
       return;
@@ -3235,7 +3239,7 @@
 
   function digestCacheKey(info) {
     if (info.kind === 'home') return 'rts.digest.home.v7.' + info.host + '.' + info.sort;
-    if (info.kind === 'search') return 'rts.digest.search.v10.' + encodeURIComponent(JSON.stringify([info.sub.toLowerCase(), info.query, info.sort, info.t, info.scope]));
+    if (info.kind === 'search') return 'rts.digest.search.v11.' + encodeURIComponent(JSON.stringify([info.sub.toLowerCase(), info.query, info.sort, info.t, info.scope]));
     var id = info.sub.toLowerCase();
     if (info.kind === 'user-multi') id = 'multi.' + info.user.toLowerCase() + '.' + info.name.toLowerCase();
     else if (info.kind === 'me-multi') id = 'multi.me.' + info.name.toLowerCase();
