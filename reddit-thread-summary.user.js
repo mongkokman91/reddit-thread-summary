@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Reddit Thread Summary
 // @namespace    https://github.com/mongkokman91/reddit-thread-summary
-// @version      1.1.17
+// @version      1.1.18
 // @description  AI TL;DR at the top of a Reddit thread, plus a short AI recap under posts in feeds.
 // @author       mongkokman91
 // @license      MIT
@@ -2403,7 +2403,8 @@
   // Reddit exposes sticky status in listing JSON, on post cards, or in the
   // Community Highlights shelf. A highlighted post can also appear as a
   // separate, unmarked card in the feed.
-  var HIGHLIGHT_SHELF = 'shreddit-community-highlights, shreddit-subreddit-community-highlights, ' +
+  var HIGHLIGHT_SHELF = 'community-highlight-carousel, .community-highlight-carousel, ' +
+    'shreddit-community-highlights, shreddit-subreddit-community-highlights, ' +
     '[data-testid="community-highlights"], [data-testid="community-highlights-carousel"], [aria-label="Community highlights" i]';
   var PINNABLE_CARD = 'shreddit-post, .thing.link, .search-result-link, [data-testid="post-container"]';
   var PINNED_FLAG = '.stickied, .pinned, [stickied]:not([stickied="false"]):not([stickied="0"]), ' +
@@ -2435,12 +2436,20 @@
   function collectPinnedPostIds(doc) {
     var ids = Object.create(null);
     if (!doc || !doc.querySelectorAll) return ids;
-    Array.prototype.forEach.call(doc.querySelectorAll(HIGHLIGHT_SHELF), function (shelf) {
-      Array.prototype.forEach.call(shelf.querySelectorAll('shreddit-post, a[href*="/comments/"]'), function (el) {
+    function readShelf(root, depth) {
+      Array.prototype.forEach.call(root.querySelectorAll('shreddit-post, a[href*="/comments/"]'), function (el) {
         var link = el.matches('a') ? searchPostLink(el, 'https://www.reddit.com/') : null;
         var id = el.matches('a') ? (link && link.id) : cardPostId(el);
         if (id) ids[id] = true;
       });
+      if (depth < 1) return;
+      if (root.shadowRoot) readShelf(root.shadowRoot, depth - 1);
+      Array.prototype.forEach.call(root.querySelectorAll('*'), function (node) {
+        if (node.shadowRoot) readShelf(node.shadowRoot, depth - 1);
+      });
+    }
+    Array.prototype.forEach.call(doc.querySelectorAll(HIGHLIGHT_SHELF), function (shelf) {
+      readShelf(shelf, 3);
     });
     Array.prototype.forEach.call(doc.querySelectorAll(PINNABLE_CARD), function (card) {
       if (isPinnedCard(card)) {
@@ -3195,15 +3204,15 @@
   }
 
   function digestCacheKey(info) {
-    if (info.kind === 'home') return 'rts.digest.home.v6.' + info.host + '.' + info.sort;
-    if (info.kind === 'search') return 'rts.digest.search.v9.' + encodeURIComponent(JSON.stringify([info.sub.toLowerCase(), info.query, info.sort, info.t, info.scope]));
+    if (info.kind === 'home') return 'rts.digest.home.v7.' + info.host + '.' + info.sort;
+    if (info.kind === 'search') return 'rts.digest.search.v10.' + encodeURIComponent(JSON.stringify([info.sub.toLowerCase(), info.query, info.sort, info.t, info.scope]));
     var id = info.sub.toLowerCase();
     if (info.kind === 'user-multi') id = 'multi.' + info.user.toLowerCase() + '.' + info.name.toLowerCase();
     else if (info.kind === 'me-multi') id = 'multi.me.' + info.name.toLowerCase();
     else if (info.kind === 'combined') {
       id = 'multi.r.' + info.parts.map(function (part) { return part.toLowerCase(); }).join('+');
     }
-    return 'rts.digest.brief.v7.' + id + '.' + info.sort + '.' + (info.t || '-');
+    return 'rts.digest.brief.v8.' + id + '.' + info.sort + '.' + (info.t || '-');
   }
 
   function readDigestCache(key) {
