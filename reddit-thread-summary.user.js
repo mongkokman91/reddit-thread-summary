@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Reddit Thread Summary
 // @namespace    https://github.com/mongkokman91/reddit-thread-summary
-// @version      1.1.25
+// @version      1.1.26
 // @description  AI TL;DR at the top of a Reddit thread, plus a short AI recap under posts in feeds.
 // @author       mongkokman91
 // @license      MIT
@@ -2950,10 +2950,13 @@
 
   // New Reddit fetches the next page when faceplate-partial[slot="load-after"]
   // scrolls into view. Old Reddit uses next/prev links, which we leave alone.
+  var pausedFeedSources = new WeakMap();
+  var activeFeedLoads = new WeakSet();
+
   function isFeedSentinel(el) {
     if (!el || !el.getAttribute || String(el.tagName || '').toUpperCase() !== 'FACEPLATE-PARTIAL') return false;
     if (isOldReddit() || isSearchPage()) return false;
-    var src = el.getAttribute('src') || '';
+    var src = el.getAttribute('src') || pausedFeedSources.get(el) || '';
     if (/comment/i.test(src)) return false;
     if (el.closest && el.closest('shreddit-comment-tree, shreddit-comment, #right-sidebar-container, #right-sidebar-contents, #left-sidebar-container, aside, [role="complementary"]')) return false;
     // A hydrated partial can contain the actual post list, not just its loader.
@@ -3018,9 +3021,9 @@
 
   function unmarkFeedSentinel(node) {
     node.classList.remove('rts-feed-sentinel');
-    if (node.getAttribute('data-rts-restore-lazy') !== '1') return;
-    node.removeAttribute('data-rts-restore-lazy');
-    if (node.getAttribute('loading') === 'action') node.setAttribute('loading', 'lazy');
+    var src = pausedFeedSources.get(node);
+    pausedFeedSources.delete(node);
+    if (src && !node.getAttribute('src')) node.setAttribute('src', src);
   }
 
   function loadMorePosts(sentinel, button) {
@@ -3029,13 +3032,19 @@
       button.textContent = 'No more posts';
       return;
     }
+    if (activeFeedLoads.has(sentinel)) return;
+    activeFeedLoads.add(sentinel);
     button.disabled = true;
     button.textContent = 'Loading…';
     var before = countFeedPosts();
     try {
+      var src = pausedFeedSources.get(sentinel);
+      if (src) sentinel.setAttribute('src', src);
       if (typeof sentinel.loadContent === 'function') sentinel.loadContent();
       else sentinel.setAttribute('loading', 'eager');
     } catch (err) {
+      activeFeedLoads.delete(sentinel);
+      applyInfiniteScroll();
       button.disabled = false;
       button.textContent = 'Load more posts';
       return;
@@ -3047,6 +3056,7 @@
       var gone = !sentinel.isConnected;
       if (!grew && !gone && tries < 40) return;
       clearInterval(timer);
+      activeFeedLoads.delete(sentinel);
       applyInfiniteScroll();
       if (!button.isConnected) return;
       var stillThere = document.querySelector('faceplate-partial[slot="load-after"], .rts-feed-sentinel');
@@ -3093,9 +3103,10 @@
         continue;
       }
       partials[i].classList.add('rts-feed-sentinel');
-      if ((partials[i].getAttribute('loading') || '') === 'lazy') {
-        partials[i].setAttribute('data-rts-restore-lazy', '1');
-        partials[i].setAttribute('loading', 'action');
+      var src = partials[i].getAttribute('src');
+      if (src && (!activeFeedLoads.has(partials[i]) || src !== pausedFeedSources.get(partials[i]))) {
+        pausedFeedSources.set(partials[i], src);
+        partials[i].removeAttribute('src');
       }
       live.push(partials[i]);
       ensureLoadMoreButton(partials[i]);
@@ -4293,7 +4304,17 @@
     }
     var root = document.documentElement;
     if (root && typeof MutationObserver === 'function') {
-      new MutationObserver(queueSync).observe(root, { childList: true, subtree: true });
+      new MutationObserver(function (records) {
+        var paginationChanged = records.some(function (record) {
+          if (record.type === 'attributes') return isFeedSentinel(record.target);
+          return Array.prototype.some.call(record.addedNodes, function (node) {
+            return node.nodeType === 1 && (node.matches('faceplate-partial, shreddit-post') ||
+              node.querySelector('faceplate-partial, shreddit-post'));
+          });
+        });
+        if (paginationChanged) applyInfiniteScroll();
+        queueSync();
+      }).observe(root, { childList: true, subtree: true, attributes: true, attributeFilter: ['src'] });
       new MutationObserver(function () { applyTheme(panelEl); }).observe(root, {
         attributes: true,
         attributeFilter: ['class', 'theme', 'data-theme']
