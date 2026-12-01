@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Reddit Thread Summary
 // @namespace    https://github.com/mongkokman91/reddit-thread-summary
-// @version      1.1.26
+// @version      1.1.26.2
 // @description  AI TL;DR at the top of a Reddit thread, plus a short AI recap under posts in feeds.
 // @author       mongkokman91
 // @license      MIT
@@ -29,6 +29,7 @@
 // @connect      m.reddit.com
 // @connect      reddit.com
 // @connect      generativelanguage.googleapis.com
+// @grant        GM_setClipboard
 // ==/UserScript==
 
 /*
@@ -4409,4 +4410,23 @@
   if (window.top && window.top !== window.self) return;
   installSentinelGuard();
   boot();
+})();
+
+(function () {
+    'use strict';
+    if (location.hostname === 'www.reddit.com') GM_addStyle('shreddit-ad-post { display: none !important; }');
+    GM_registerMenuCommand('Copy post URLs', () => {
+        const urls = new Set();
+        for (const link of document.links) {
+            const url = new URL(link.href);
+            if (/^https?:$/.test(url.protocol) && /(^|\.)reddit\.com$/i.test(url.hostname) &&
+                url.pathname.includes('/comments/')) urls.add(url.href);
+        }
+        if (!urls.size) {
+            alert('No Reddit post links found on this page.');
+            return;
+        }
+        GM_setClipboard([...urls].join('\n'));
+        alert('Copied ' + urls.size + ' Reddit post URL(s).');
+    });
 })();
