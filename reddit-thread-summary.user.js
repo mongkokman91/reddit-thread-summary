@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Reddit Thread Summary
 // @namespace    https://github.com/mongkokman91/reddit-thread-summary
-// @version      1.1.26.2
+// @version      1.1.26.4
 // @description  AI TL;DR at the top of a Reddit thread, plus a short AI recap under posts in feeds.
 // @author       mongkokman91
 // @license      MIT
@@ -4429,4 +4429,54 @@
         GM_setClipboard([...urls].join('\n'));
         alert('Copied ' + urls.size + ' Reddit post URL(s).');
     });
+})();
+
+(function () {
+    'use strict';
+
+    const key = 'redirectToOldReddit';
+    const enabled = GM_getValue(key, false);
+    const isPoll = (url) => /^\/poll(?:\/|$)/.test(url.pathname);
+    const classicUrl = (url) => {
+        if (url.protocol === 'https:' && url.hostname === 'www.reddit.com' && !isPoll(url)) {
+            url.hostname = 'old.reddit.com';
+        }
+        return url;
+    };
+
+    GM_registerMenuCommand(enabled ? 'Stop routing links to Old Reddit' : 'Route links to Old Reddit', () => {
+        GM_setValue(key, !enabled);
+        const target = classicUrl(new URL(location.href));
+        if (!enabled && target.href !== location.href) location.replace(target.href);
+        else location.reload();
+    });
+    if (!enabled) return;
+
+    const target = classicUrl(new URL(location.href));
+    if (target.href !== location.href) {
+        location.replace(target.href);
+        return;
+    }
+    if (isPoll(target)) return;
+
+    function rewrite(anchor) {
+        try {
+            const original = anchor.href;
+            const dest = classicUrl(new URL(original));
+            if (dest.href !== original) anchor.href = dest.href;
+        } catch {
+            // Leave anchors without absolute URLs intact.
+        }
+    }
+    function scan(node) {
+        if (node.matches?.('a[href]')) rewrite(node);
+        node.querySelectorAll?.('a[href]').forEach(rewrite);
+    }
+    scan(document);
+    new MutationObserver((changes) => {
+        for (const change of changes) {
+            if (change.type === 'attributes') scan(change.target);
+            else change.addedNodes.forEach(scan);
+        }
+    }).observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ['href'] });
 })();
