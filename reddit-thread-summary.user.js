@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Reddit Thread Summary
 // @namespace    https://github.com/mongkokman91/reddit-thread-summary
-// @version      1.1.26.4
+// @version      1.1.27
 // @description  AI TL;DR at the top of a Reddit thread, plus a short AI recap under posts in feeds.
 // @author       mongkokman91
 // @license      MIT
@@ -15,7 +15,7 @@
 // @match        https://sh.reddit.com/*
 // @match        https://m.reddit.com/*
 // @noframes
-// @run-at       document-idle
+// @run-at       document-start
 // @grant        GM_xmlhttpRequest
 // @grant        GM_setValue
 // @grant        GM_getValue
@@ -2606,6 +2606,8 @@
     if (!onRetry) return;
     var button = document.createElement('button');
     button.type = 'button';
+    // Mobile feed components may render only named light-DOM slots.
+    if (sentinel.slot) button.slot = sentinel.slot;
     button.className = 'rts-load-more';
     button.textContent = 'Try again';
     button.addEventListener('click', function (event) {
@@ -2951,32 +2953,42 @@
 
   // New Reddit fetches the next page when faceplate-partial[slot="load-after"]
   // scrolls into view. Old Reddit uses next/prev links, which we leave alone.
+  var FEED_POST = 'shreddit-post, [data-testid="post-container"]';
+  var NON_FEED = 'shreddit-comment-tree, shreddit-comment, #right-sidebar-container, #right-sidebar-contents, #left-sidebar-container, aside, [role="complementary"]';
   var pausedFeedSources = new WeakMap();
+  var originalFeedLoading = new WeakMap();
   var activeFeedLoads = new WeakSet();
 
   function isFeedSentinel(el) {
     if (!el || !el.getAttribute || String(el.tagName || '').toUpperCase() !== 'FACEPLATE-PARTIAL') return false;
-    if (isOldReddit() || isSearchPage()) return false;
+    if (isOldReddit() || isSearchPage() || isThreadUrl(location.href)) return false;
     var src = el.getAttribute('src') || pausedFeedSources.get(el) || '';
-    if (/comment/i.test(src)) return false;
-    if (el.closest && el.closest('shreddit-comment-tree, shreddit-comment, #right-sidebar-container, #right-sidebar-contents, #left-sidebar-container, aside, [role="complementary"]')) return false;
+    // Community names and query strings can contain "comment"; only exclude
+    // comment endpoints, not a feed whose URL mentions the word.
+    if (/(?:^|\/)(?:comment[s]?|comment-tree|more-comments)(?:\/|$)/i.test(src.split(/[?#]/)[0])) return false;
+    if (el.closest && el.closest(NON_FEED)) return false;
     // A hydrated partial can contain the actual post list, not just its loader.
     if (el.querySelector && el.querySelector('shreddit-post, [data-testid="post-container"], .thing.link')) return false;
     if ((el.getAttribute('slot') || '') === 'load-after') return true;
     return /\/svc\/shreddit\/(?:community-more-posts|feeds)\//i.test(src);
   }
 
-  function shouldPauseFeedSentinel(el) {
+  function shouldPauseFeedSentinel(el, pinnedIds) {
     if (!isFeedSentinel(el)) return false;
     if (!el.closest || typeof document === 'undefined') return true;
-    var feed = el.closest('shreddit-feed, #main-content, main, [role="main"]');
-    if (!feed) return true;
-    var ids = collectPinnedPostIds(document);
-    // Allow Reddit to bootstrap its first page when the feed is empty or all
-    // currently mounted cards are highlights, ads, or pinned duplicates.
-    return Array.prototype.some.call(feed.querySelectorAll('shreddit-post, [data-testid="post-container"]'), function (post) {
-      return !isPromotedCard(post) && !isPinnedCard(post, ids);
-    });
+    var main = el.closest('#main-content, main, [role="main"]');
+    var feed = el.closest('shreddit-feed');
+    if (!feed && !main) return true;
+    var ids = pinnedIds || collectPinnedPostIds(document);
+    // Some responsive layouts place the loader in a separate child feed.
+    // Look at the containing main feed too, but never count sidebar cards.
+    function hasPosts(scope) {
+      return scope && Array.prototype.some.call(scope.querySelectorAll(FEED_POST), function (post) {
+        return !post.closest(NON_FEED) && !isPromotedCard(post) && !isPinnedCard(post, ids);
+      });
+    }
+    // Allow an empty feed to bootstrap its first real batch.
+    return hasPosts(feed) || (main !== feed && hasPosts(main));
   }
 
   function installSentinelGuard() {
@@ -3009,7 +3021,7 @@
 
   function countFeedPosts() {
     if (typeof document === 'undefined') return 0;
-    return document.querySelectorAll('shreddit-post').length;
+    return document.querySelectorAll(FEED_POST).length;
   }
 
   function removeLoadMoreButtons() {
@@ -3024,6 +3036,12 @@
     node.classList.remove('rts-feed-sentinel');
     var src = pausedFeedSources.get(node);
     pausedFeedSources.delete(node);
+    if (originalFeedLoading.has(node)) {
+      var loading = originalFeedLoading.get(node);
+      originalFeedLoading.delete(node);
+      if (loading === null) node.removeAttribute('loading');
+      else node.setAttribute('loading', loading);
+    }
     if (src && !node.getAttribute('src')) node.setAttribute('src', src);
   }
 
@@ -3076,6 +3094,8 @@
     if (previous && previous.classList && previous.classList.contains('rts-load-more')) return previous;
     var button = document.createElement('button');
     button.type = 'button';
+    // Mobile feed components may render only named light-DOM slots.
+    if (sentinel.slot) button.slot = sentinel.slot;
     button.className = 'rts-load-more';
     button.textContent = 'Load more posts';
     button.addEventListener('click', function (event) {
@@ -3090,7 +3110,7 @@
   function applyInfiniteScroll() {
     if (typeof document === 'undefined' || !document.documentElement) return;
     var root = document.documentElement;
-    if (isOldReddit() || isSearchPage() || !infiniteScrollDisabled()) {
+    if (isOldReddit() || isSearchPage() || isThreadUrl(location.href) || !infiniteScrollDisabled()) {
       root.classList.remove('rts-no-infinite');
       removeLoadMoreButtons();
       return;
@@ -3098,16 +3118,24 @@
     root.classList.add('rts-no-infinite');
     var partials = document.querySelectorAll('faceplate-partial');
     var live = [];
+    var pinnedIds;
     for (var i = 0; i < partials.length; i++) {
-      if (!shouldPauseFeedSentinel(partials[i])) {
+      if (isFeedSentinel(partials[i]) && !pinnedIds) pinnedIds = collectPinnedPostIds(document);
+      if (!shouldPauseFeedSentinel(partials[i], pinnedIds)) {
         if (partials[i].classList.contains('rts-feed-sentinel')) unmarkFeedSentinel(partials[i]);
         continue;
       }
       partials[i].classList.add('rts-feed-sentinel');
       var src = partials[i].getAttribute('src');
-      if (src && (!activeFeedLoads.has(partials[i]) || src !== pausedFeedSources.get(partials[i]))) {
-        pausedFeedSources.set(partials[i], src);
-        partials[i].removeAttribute('src');
+      if (!activeFeedLoads.has(partials[i]) || (src && src !== pausedFeedSources.get(partials[i]))) {
+        if (!originalFeedLoading.has(partials[i])) originalFeedLoading.set(partials[i], partials[i].getAttribute('loading'));
+        // Disarm native lazy/eager loading as well as removing the URL. This
+        // works independently of the browser/user-script observer sandbox.
+        if (partials[i].getAttribute('loading') !== 'action') partials[i].setAttribute('loading', 'action');
+        if (src) {
+          pausedFeedSources.set(partials[i], src);
+          partials[i].removeAttribute('src');
+        }
       }
       live.push(partials[i]);
       ensureLoadMoreButton(partials[i]);
@@ -3121,6 +3149,25 @@
       }
       if (!attached) buttons[j].remove();
     }
+  }
+
+  function startFeedPaginationGuard() {
+    // The pagination sentinel can already be in view when a short mobile
+    // feed hydrates. Watch the DOM before normal recap/UI startup.
+    if (typeof MutationObserver === 'function') {
+      var relevant = 'faceplate-partial, ' + FEED_POST;
+      new MutationObserver(function (records) {
+        if (records.some(function (record) {
+          if (record.type === 'attributes') {
+            return isFeedSentinel(record.target) || record.target.classList.contains('rts-feed-sentinel');
+          }
+          return Array.prototype.some.call(record.addedNodes, function (node) {
+            return node.nodeType === 1 && (node.matches(relevant) || node.querySelector(relevant));
+          });
+        })) applyInfiniteScroll();
+      }).observe(document, { childList: true, subtree: true, attributes: true, attributeFilter: ['src', 'slot', 'loading'] });
+    }
+    applyInfiniteScroll();
   }
 
   function toggleInfiniteScroll() {
@@ -4305,17 +4352,7 @@
     }
     var root = document.documentElement;
     if (root && typeof MutationObserver === 'function') {
-      new MutationObserver(function (records) {
-        var paginationChanged = records.some(function (record) {
-          if (record.type === 'attributes') return isFeedSentinel(record.target);
-          return Array.prototype.some.call(record.addedNodes, function (node) {
-            return node.nodeType === 1 && (node.matches('faceplate-partial, shreddit-post') ||
-              node.querySelector('faceplate-partial, shreddit-post'));
-          });
-        });
-        if (paginationChanged) applyInfiniteScroll();
-        queueSync();
-      }).observe(root, { childList: true, subtree: true, attributes: true, attributeFilter: ['src'] });
+      new MutationObserver(queueSync).observe(root, { childList: true, subtree: true });
       new MutationObserver(function () { applyTheme(panelEl); }).observe(root, {
         attributes: true,
         attributeFilter: ['class', 'theme', 'data-theme']
@@ -4409,12 +4446,18 @@
   if (typeof document === 'undefined') return;
   if (window.top && window.top !== window.self) return;
   installSentinelGuard();
-  boot();
+  startFeedPaginationGuard();
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot, { once: true });
+  else boot();
 })();
 
 (function () {
     'use strict';
-    if (location.hostname === 'www.reddit.com') GM_addStyle('shreddit-ad-post { display: none !important; }');
+    if (location.hostname === 'www.reddit.com') {
+        const hidePromoted = () => GM_addStyle('shreddit-ad-post { display: none !important; }');
+        if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', hidePromoted, { once: true });
+        else hidePromoted();
+    }
     GM_registerMenuCommand('Copy post URLs', () => {
         const urls = new Set();
         for (const link of document.links) {
@@ -4478,5 +4521,5 @@
             if (change.type === 'attributes') scan(change.target);
             else change.addedNodes.forEach(scan);
         }
-    }).observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ['href'] });
+    }).observe(document, { childList: true, subtree: true, attributes: true, attributeFilter: ['href'] });
 })();
