@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Reddit Thread Summary
 // @namespace    https://github.com/mongkokman91/reddit-thread-summary
-// @version      1.1.27
+// @version      1.1.28
 // @description  AI TL;DR at the top of a Reddit thread, plus a short AI recap under posts in feeds.
 // @author       mongkokman91
 // @license      MIT
@@ -2533,6 +2533,7 @@
     box.className = 'rts-feed';
     box.id = 'rts-feed-' + postId;
     box.dataset.postId = postId;
+    box.dataset.rtsVersion = '1.1.28';
     box.setAttribute('data-collapsed', 'false');
     var toggle = document.createElement('button');
     toggle.type = 'button';
@@ -2606,8 +2607,6 @@
     if (!onRetry) return;
     var button = document.createElement('button');
     button.type = 'button';
-    // Mobile feed components may render only named light-DOM slots.
-    if (sentinel.slot) button.slot = sentinel.slot;
     button.className = 'rts-load-more';
     button.textContent = 'Try again';
     button.addEventListener('click', function (event) {
