@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Reddit Thread Summary
 // @namespace    https://github.com/mongkokman91/reddit-thread-summary
-// @version      1.1.28
+// @version      1.1.29
 // @description  AI TL;DR at the top of a Reddit thread, plus a short AI recap under posts in feeds.
 // @author       mongkokman91
 // @license      MIT
@@ -3216,6 +3216,7 @@
   var digestToken = 0;
   var searchDigestBox = null;
   var homeDigestBox = null;
+  var lastHomeDigestSample = null;
 
   function homeDigestEnabled() {
     var value = gmGet(KEY_HOME_DIGEST_ON, true);
@@ -3250,13 +3251,36 @@
     return slug.charAt(0).toUpperCase() + slug.slice(1);
   }
 
-  function subredditFeed(href) {
+  function normalizeHomeTab(value) {
+    var label = String(value || '').toLowerCase().replace(/[\s_-]+/g, '');
+    if (label === 'following') return 'following';
+    if (label === 'foryou' || label === 'home') return 'for-you';
+    return '';
+  }
+
+  function homeDigestTab(url, doc) {
+    var selected = doc && doc.querySelectorAll ? doc.querySelectorAll(
+      '[aria-selected="true"], [aria-current="page"], [aria-current="true"], [aria-pressed="true"], [data-state="active"]') : [];
+    for (var i = 0; i < selected.length; i++) {
+      var el = selected[i];
+      if (el.closest('[hidden], [aria-hidden="true"], aside, shreddit-post, shreddit-comments-page')) continue;
+      var label = (el.getAttribute('aria-label') || el.textContent || '').trim();
+      if (/^home$/i.test(label)) continue; // This may be the sidebar link, not a feed tab.
+      var tab = normalizeHomeTab(label);
+      if (tab) return tab;
+    }
+    return normalizeHomeTab(url.searchParams.get('feed')) || normalizeHomeTab(url.searchParams.get('tab')) ||
+      (/^\/following\/?$/i.test(url.pathname) ? 'following' : '');
+  }
+
+  function subredditFeed(href, doc) {
     try {
       var url = new URL(href);
       if (!HOSTS[url.hostname]) return null;
       if (/\/comments\//i.test(url.pathname)) return null;
-      if (url.pathname === '/' || /^\/home\/?$/i.test(url.pathname)) {
-        return { kind: 'home', sub: 'Home', host: url.hostname, sort: sortFromUrl(url).sort, t: '' };
+      if (url.pathname === '/' || /^\/(?:home|following)\/?$/i.test(url.pathname)) {
+        var homeSort = sortFromUrl(url);
+        return { kind: 'home', sub: 'Home', host: url.hostname, homeTab: homeDigestTab(url, doc), sort: homeSort.sort, t: homeSort.t };
       }
       var search = url.pathname.match(/^\/(?:r\/([a-z0-9_]+)\/)?search\/?$/i);
       if (search) {
@@ -3305,7 +3329,7 @@
   }
 
   function digestCacheKey(info) {
-    if (info.kind === 'home') return 'rts.digest.home.v7.' + info.host + '.' + info.sort;
+    if (info.kind === 'home') return 'rts.digest.home.v8.' + info.host + '.' + (info.homeTab || 'default') + '.' + info.sort + '.' + (info.t || '-');
     if (info.kind === 'search') return 'rts.digest.search.v11.' + encodeURIComponent(JSON.stringify([info.sub.toLowerCase(), info.query, info.sort, info.t, info.scope]));
     var id = info.sub.toLowerCase();
     if (info.kind === 'user-multi') id = 'multi.' + info.user.toLowerCase() + '.' + info.name.toLowerCase();
@@ -3446,9 +3470,37 @@
       doc.querySelector('shreddit-feed') || doc.querySelector('main, [role="main"], #main-content'));
   }
 
+  function visibleHomeFeedRoot(doc) {
+    if (!doc || !doc.querySelectorAll) return null;
+    var feeds = doc.querySelectorAll('main shreddit-feed, [role="main"] shreddit-feed, #siteTable, shreddit-feed, shreddit-feed');
+    for (var i = 0; i < feeds.length; i++) {
+      if (!feeds[i].closest('[hidden], [inert], [aria-hidden="true"], aside, nav')) return feeds[i];
+    }
+    // Don't scrape the whole page when all known feeds are hidden.
+    return feeds.length ? null : homeFeedRoot(doc);
+  }
+
   function scrapeHomePosts(doc) {
-    var root = homeFeedRoot(doc);
+    var root = visibleHomeFeedRoot(doc);
     return root ? scrapeDigestPosts(doc, root) : [];
+  }
+
+  function takeHomeDigestSample(info, posts, root) {
+    var tab = info.homeTab || '';
+    var ids = posts.map(function (post) { return post.id; });
+    if (!ids.length) return [];
+    if (lastHomeDigestSample && tab && lastHomeDigestSample.tab && lastHomeDigestSample.tab !== tab) {
+      // The active tab can update before Reddit swaps its cards. Ignore an
+      // unchanged list, including a partially loaded or appended version.
+      var previous = lastHomeDigestSample.ids;
+      var shorter = Math.min(previous.length, ids.length);
+      var oldRoot = lastHomeDigestSample.root;
+      var replaced = root && oldRoot && root !== oldRoot &&
+        (!oldRoot.isConnected || oldRoot.closest('[hidden], [inert], [aria-hidden="true"]'));
+      if (!replaced && ids.slice(0, shorter).every(function (id, index) { return id === previous[index]; })) return [];
+    }
+    lastHomeDigestSample = { tab: tab, ids: ids, root: root };
+    return posts;
   }
 
   function scrapeSubredditPosts(doc, info, allLoaded) {
@@ -3699,7 +3751,7 @@
 
   function findDigestAnchor(doc, info) {
     if (info && info.kind === 'home') {
-      var root = homeFeedRoot(doc);
+      var root = visibleHomeFeedRoot(doc);
       if (!root) return null;
       var homeAnchor = root.matches('shreddit-feed, #siteTable') ? root : root.querySelector('shreddit-post, .thing.link');
       return homeAnchor && homeAnchor.parentElement ? { position: 'before', node: homeAnchor } : null;
@@ -3982,8 +4034,7 @@
     refresh.addEventListener('click', function (event) {
       event.preventDefault();
       event.stopPropagation();
-      var info = subredditFeed(location.href);
-      if (info) runDigest(info, box, true);
+      syncDigest(true);
     });
     applyDigestCollapsed(box, gmGet(KEY_DIGEST_COLLAPSED, false) === true);
     return box;
@@ -3999,7 +4050,8 @@
   }
 
   function digestHeading(info) {
-    if (info && info.kind === 'home') return 'AI digest of your Home feed';
+    if (info && info.kind === 'home') return 'AI digest of your ' +
+      (info.homeTab === 'following' ? 'Following' : info.homeTab === 'for-you' ? 'For You' : 'Home') + ' feed';
     if (info && info.kind === 'search') return 'AI digest of search results' + (info.sub ? ' in r/' + info.sub : '');
     var name = (info && info.sort) || 'best';
     var label = name.charAt(0).toUpperCase() + name.slice(1);
@@ -4081,9 +4133,16 @@
     var title = box.querySelector('.rts-title');
     if (title) title.textContent = digestHeading(info);
     var home = info.kind === 'home';
-    var homePosts = home ? (info.homePosts || scrapeHomePosts(document)) : null;
+    if (home && box.dataset.refreshing !== 'true') {
+      var oldNote = box.querySelector('.rts-note');
+      if (oldNote) oldNote.textContent = '';
+    }
+    var homePosts = home ? (info.homePosts || takeHomeDigestSample(info, scrapeHomePosts(document), visibleHomeFeedRoot(document))) : null;
     if (home && !homePosts.length) {
-      showDigestStatus(box, 'Waiting for posts in your Home feed…');
+      var note = box.querySelector('.rts-note');
+      if (note) note.textContent = '';
+      box.dataset.refreshing = 'false';
+      showDigestStatus(box, 'Waiting for posts in the selected feed…');
       box.dataset.state = 'waiting-for-home';
       return;
     }
@@ -4095,6 +4154,7 @@
       if (cached && my === digestToken) {
         if (!cached.sub) cached.sub = info.sub;
         if (!cached.sort) cached.sort = info.sort;
+        if (home) cached.homeTab = info.homeTab;
         showDigest(box, cached);
         return;
       }
@@ -4102,7 +4162,7 @@
     showDigestStatus(box, home ? 'Reading your Home feed…' : (info.kind === 'search' ? 'Reading search results…' : 'Reading r/' + info.sub + '…'));
     var alive = true;
     var timer = setTimeout(function () {
-      if (!alive || box.dataset.key !== keyName) return;
+      if (!alive || my !== digestToken || box.dataset.key !== keyName) return;
       alive = false;
       showDigestError(box, 'The digest took too long. Try again.');
     }, SUMMARY_TIMEOUT_MS);
@@ -4175,6 +4235,7 @@
         t: info.usedSort && info.usedSort !== info.sort ? '' : (info.t || ''),
         sub: info.sub,
         kind: info.kind,
+        homeTab: info.homeTab || '',
         evidenceCount: evidenceCount,
         replyCount: posts.filter(function (post) { return !!post.commentsText; }).length,
         listingCount: posts.length,
@@ -4194,10 +4255,11 @@
 
   function syncDigest(force) {
     if (typeof document === 'undefined') return;
-    var info = subredditFeed(location.href);
+    var info = subredditFeed(location.href, document);
     var existing = document.getElementById('rts-digest');
     var search = info && info.kind === 'search';
     var home = info && info.kind === 'home';
+    if (!home) lastHomeDigestSample = null;
     if (!home && homeDigestBox) {
       digestToken++;
       homeDigestBox.remove();
@@ -4243,7 +4305,7 @@
     syncQuestionBox(box, info, key);
     if (!force && box.dataset.key === key && box.dataset.state) {
       if (home && box.dataset.state === 'waiting-for-home') {
-        info.homePosts = scrapeHomePosts(document);
+        info.homePosts = takeHomeDigestSample(info, scrapeHomePosts(document), visibleHomeFeedRoot(document));
         if (!info.homePosts.length) return;
       } else if (info.kind === 'subreddit' && box.dataset.state === 'waiting-for-posts') {
         info.renderedPosts = scrapeSubredditPosts(document, info);
@@ -4351,7 +4413,10 @@
     }
     var root = document.documentElement;
     if (root && typeof MutationObserver === 'function') {
-      new MutationObserver(queueSync).observe(root, { childList: true, subtree: true });
+      new MutationObserver(queueSync).observe(root, {
+        childList: true, subtree: true, attributes: true,
+        attributeFilter: ['aria-selected', 'aria-current', 'aria-pressed', 'aria-hidden', 'hidden', 'inert', 'data-state']
+      });
       new MutationObserver(function () { applyTheme(panelEl); }).observe(root, {
         attributes: true,
         attributeFilter: ['class', 'theme', 'data-theme']
@@ -4427,6 +4492,7 @@
       redditHttpError: redditHttpError,
       scrapeDigestPosts: scrapeDigestPosts,
       scrapeHomePosts: scrapeHomePosts,
+      takeHomeDigestSample: takeHomeDigestSample,
       syncDigest: syncDigest,
       onCardVisible: onCardVisible,
       scanFeed: scanFeed,
