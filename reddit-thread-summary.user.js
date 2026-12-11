@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Reddit Thread Summary
 // @namespace    https://github.com/mongkokman91/reddit-thread-summary
-// @version      1.1.29
+// @version      1.1.30
 // @description  AI TL;DR at the top of a Reddit thread, plus a short AI recap under posts in feeds.
 // @author       mongkokman91
 // @license      MIT
@@ -3259,6 +3259,12 @@
   }
 
   function homeDigestTab(url, doc) {
+    // Reddit's live Home toggle uses a Faceplate tab group without aria-selected.
+    // Its address can stay ?feed=home even when Following is selected.
+    var active = doc && doc.querySelector ? doc.querySelector(
+      '#feed-tab-group [data-feed-token][faceplate-tab-selected], #feed-tab-group [data-feed-token].tab-selected') : null;
+    var activeTab = active && normalizeHomeTab(active.getAttribute('data-feed-token'));
+    if (activeTab) return activeTab;
     var selected = doc && doc.querySelectorAll ? doc.querySelectorAll(
       '[aria-selected="true"], [aria-current="page"], [aria-current="true"], [aria-pressed="true"], [data-state="active"]') : [];
     for (var i = 0; i < selected.length; i++) {
@@ -3487,9 +3493,20 @@
 
   function takeHomeDigestSample(info, posts, root) {
     var tab = info.homeTab || '';
+    var feedTab = '';
+    var reloadUrl = root && root.getAttribute && root.getAttribute('reload-url');
+    if (reloadUrl) {
+      try {
+        var listing = new URL(reloadUrl, 'https://www.reddit.com');
+        if (HOSTS[listing.hostname] && listing.pathname === '/svc/shreddit/feeds/interest-home-feed') {
+          feedTab = normalizeHomeTab(listing.searchParams.get('feed'));
+        }
+      } catch (err) { /* use the post sample guard when there is no usable feed marker */ }
+    }
+    if (tab && feedTab && tab !== feedTab) return [];
     var ids = posts.map(function (post) { return post.id; });
     if (!ids.length) return [];
-    if (lastHomeDigestSample && tab && lastHomeDigestSample.tab && lastHomeDigestSample.tab !== tab) {
+    if (!feedTab && lastHomeDigestSample && tab && lastHomeDigestSample.tab && lastHomeDigestSample.tab !== tab) {
       // The active tab can update before Reddit swaps its cards. Ignore an
       // unchanged list, including a partially loaded or appended version.
       var previous = lastHomeDigestSample.ids;
@@ -4415,7 +4432,8 @@
     if (root && typeof MutationObserver === 'function') {
       new MutationObserver(queueSync).observe(root, {
         childList: true, subtree: true, attributes: true,
-        attributeFilter: ['aria-selected', 'aria-current', 'aria-pressed', 'aria-hidden', 'hidden', 'inert', 'data-state']
+        attributeFilter: ['aria-selected', 'aria-current', 'aria-pressed', 'aria-hidden', 'hidden', 'inert', 'data-state',
+          'faceplate-tab-selected', 'data-feed-token', 'pageindex', 'reload-url']
       });
       new MutationObserver(function () { applyTheme(panelEl); }).observe(root, {
         attributes: true,
