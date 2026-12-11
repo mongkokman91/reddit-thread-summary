@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Reddit Thread Summary
 // @namespace    https://github.com/mongkokman91/reddit-thread-summary
-// @version      1.1.34
+// @version      1.1.35
 // @description  AI TL;DR at the top of a Reddit thread, plus a short AI recap under posts in feeds.
 // @author       mongkokman91
 // @license      MIT
@@ -248,7 +248,7 @@
     '}',
     '#rts-panel[data-collapsed="true"] .rts-body { display: none !important; }',
     '#rts-panel[data-collapsed="true"] .rts-collapse { width: auto; padding: 0 8px; font-size: 12px; white-space: nowrap; }',
-    '#rts-panel[data-rts-placement="after"] { z-index: auto; scroll-margin-top: 96px; }',
+    '#rts-panel[data-rts-placement="after"], #rts-panel[data-rts-placement="before-title"] { z-index: auto; scroll-margin-top: 96px; }',
     '#rts-panel .rts-hidden { display: none !important; }',
     '#rts-panel .rts-status { margin: 0 0 8px; color: var(--rts-muted); }',
     '#rts-panel .rts-bar {',
@@ -1790,13 +1790,71 @@
   // shreddit-post custom element. Old Reddit, and the older m.reddit template,
   // use #siteTable plus .commentarea. The 2020-era React UI used
   // data-test-id="post-content". The card is inserted before the post so it
-  // sits in normal flow. On narrow Shreddit pages its subreddit and post
-  // controls come first; the recap stays immediately before the discussion.
-  function shredditRecapPosition(doc) {
+  // sits in normal flow. On a narrow Shreddit thread use the visible title
+  // boundary, below Reddit's own community row, or the safe after-post fallback.
+  var mobilePlacementChecks = new WeakMap();
+
+  function isNarrowThread(doc) {
+    try { return !!(doc.defaultView && doc.defaultView.matchMedia('(max-width: 767px)').matches); }
+    catch (err) { return false; }
+  }
+
+  function positiveRect(node) {
     try {
-      if (doc.defaultView && doc.defaultView.matchMedia('(max-width: 767px)').matches) return 'after';
-    } catch (err) { /* unsupported viewport API */ }
-    return 'before';
+      var rect = node && node.getBoundingClientRect();
+      return rect && rect.width > 0 && rect.height > 0 ? rect : null;
+    } catch (err) { return null; }
+  }
+
+  function subredditRow(post) {
+    var credit = post.querySelector('[slot="credit-bar"]');
+    // Prefer the full native row so a recap cannot cover an adjacent control.
+    if (positiveRect(credit)) return credit;
+    var sub = (post.getAttribute('subreddit-name') || post.getAttribute('data-subreddit') || '')
+      .replace(/^r\//i, '').toLowerCase();
+    if (!sub) return null;
+    var links = post.querySelectorAll('a[href^="/r/"], a[href^="https://www.reddit.com/r/"]');
+    for (var i = 0; i < links.length; i++) {
+      var href = (links[i].getAttribute('href') || '').split(/[?#]/)[0]
+        .replace(/^https:\/\/www\.reddit\.com/i, '').replace(/\/$/, '').toLowerCase();
+      if (href === '/r/' + sub && positiveRect(links[i])) return links[i];
+    }
+    return null;
+  }
+
+  function shredditThreadAnchor(doc, post) {
+    if (!isNarrowThread(doc)) return { position: 'before', node: post };
+    var fallback = { position: 'after', node: post };
+    var title = post.querySelector('h1[slot="title"], [slot="title"] h1') ||
+      post.querySelector('h1[data-testid="post-title"], h1');
+    var row = subredditRow(post);
+    if (!title || !row) return fallback;
+
+    var node = title;
+    while (node.parentElement && node.parentElement !== post &&
+           node.getAttribute('slot') !== 'title') node = node.parentElement;
+    if (!node.parentElement || node === post) return fallback;
+    var slot = node.getAttribute('slot');
+    // Slot assignment is meaningful only for direct light-DOM children.
+    // Without a title slot, insert next to the actual heading, never inside
+    // a native link/button or under a competing native slot.
+    if (slot !== 'title' || node.parentElement !== post) {
+      if (title.hasAttribute('slot')) return fallback;
+      node = title;
+      slot = null;
+    }
+    if (node.parentElement.closest('a, button, [role="button"], [role="link"]')) return fallback;
+
+    var prior = node.previousElementSibling;
+    if (!prior || prior.id !== 'rts-panel' || prior.getAttribute('data-rts-placement') !== 'before-title') {
+      var rowRect = positiveRect(row);
+      var titleRect = positiveRect(title);
+      if (!rowRect || !titleRect || rowRect.bottom > titleRect.top + 1) return fallback;
+      var failed = mobilePlacementChecks.get(post);
+      if (failed && failed.node === node && failed.row === row &&
+          (failed.tries >= 3 || failed.retryAt > Date.now())) return fallback;
+    }
+    return { position: 'before-title', node: node, slot: slot, post: post, title: title, row: row };
   }
 
   function findAnchor(doc, postId, allowUnverified) {
@@ -1806,7 +1864,7 @@
     for (var i = 0; i < posts.length; i++) {
       var postIdOnEl = elementPostId(posts[i]);
       if (postIdOnEl && postIdOnEl === postId && posts[i].parentElement) {
-        return { position: shredditRecapPosition(doc), node: posts[i] };
+        return shredditThreadAnchor(doc, posts[i]);
       }
       if (postIdOnEl && postIdOnEl !== postId) conflicting = true;
       if (!postIdOnEl && !blankPost) blankPost = posts[i];
@@ -1832,7 +1890,7 @@
     }
 
     if (allowUnverified && !conflicting && blankPost && blankPost.parentElement && posts.length === 1) {
-      return { position: shredditRecapPosition(doc), node: blankPost };
+      return shredditThreadAnchor(doc, blankPost);
     }
     return null;
   }
@@ -1876,6 +1934,33 @@
 
   function placePanel(panel, anchor) {
     if (!panel || !anchor || !anchor.node) return;
+    if (anchor.position === 'before-title') {
+      var insertionParent = anchor.node.parentElement;
+      if (panel.parentElement === insertionParent && panel.nextElementSibling === anchor.node &&
+          panel.getAttribute('data-rts-placement') === 'before-title') return;
+      panel.setAttribute('data-rts-placement', 'before-title');
+      if (anchor.slot) panel.setAttribute('slot', anchor.slot);
+      else panel.removeAttribute('slot');
+      panel.style.gridColumn = '';
+      insertionParent.insertBefore(panel, anchor.node);
+      // Browser layout, not a guess about closed shadow roots, decides whether
+      // the title slot accepted the recap in a non-overlapping vertical row.
+      var rect = positiveRect(panel);
+      var row = positiveRect(anchor.row);
+      var title = positiveRect(anchor.title);
+      var postBox = positiveRect(anchor.post);
+      if (rect && row && title && postBox && rect.top >= row.bottom - 1 &&
+          rect.bottom <= title.top + 1 && rect.width >= postBox.width * 0.75 &&
+          rect.left >= postBox.left - 1 && rect.right <= postBox.right + 1) {
+        mobilePlacementChecks.delete(anchor.post);
+        return;
+      }
+      var previous = mobilePlacementChecks.get(anchor.post);
+      var tries = previous && previous.node === anchor.node && previous.row === anchor.row ? previous.tries : 0;
+      mobilePlacementChecks.set(anchor.post, { node: anchor.node, row: anchor.row, tries: tries + 1, retryAt: Date.now() + 2500 });
+      anchor = { position: 'after', node: anchor.post };
+    }
+    panel.removeAttribute('slot');
     panel.setAttribute('data-rts-placement', anchor.position);
     if (anchor.position === 'before' || anchor.position === 'after') {
       var parent = anchor.node.parentElement;
@@ -1958,6 +2043,9 @@
     panel.id = 'rts-panel';
     panel.setAttribute('role', 'region');
     panel.setAttribute('aria-label', 'AI TL;DR of the discussion');
+    panel.addEventListener('click', function (event) {
+      if (panel.getAttribute('data-rts-placement') === 'before-title') event.stopPropagation();
+    });
 
     var top = document.createElement('div');
     top.className = 'rts-top';
