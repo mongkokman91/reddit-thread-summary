@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Reddit Thread Summary
 // @namespace    https://github.com/mongkokman91/reddit-thread-summary
-// @version      1.1.36
+// @version      1.1.37
 // @description  AI TL;DR at the top of a Reddit thread, plus a short AI recap under posts in feeds.
 // @author       mongkokman91
 // @license      MIT
@@ -321,6 +321,7 @@
     '  appearance: none; border: 1px solid var(--rts-muted); color: inherit; background: transparent;',
     '  border-radius: 999px; padding: 0 8px; min-height: 34px; font: inherit; font-size: 11px;',
     '  white-space: nowrap; flex: 0 0 auto; cursor: pointer;',
+    '  max-width: min(48vw, 175px); overflow: hidden; text-overflow: ellipsis;',
     '}',
     '#rts-panel .rts-quick-model:focus-visible, .rts-feed .rts-quick-model:focus-visible { outline: 2px solid var(--rts-accent); outline-offset: 2px; }',
     '.rts-feed .rts-feed-top { display: flex; align-items: center; gap: 8px; }',
@@ -338,6 +339,7 @@
     '.rts-feed[data-collapsed="true"] .rts-feed-body { display: none !important; }',
     '.rts-feed .rts-feed-body { margin-top: 4px; }',
     '.rts-feed .rts-feed-body p { margin: 0 0 8px; font-size: 14px; }',
+    '.rts-feed .rts-feed-body .rts-feed-writer { margin: 4px 0 0; color: var(--rts-muted); font-size: 11px; }',
     '.rts-feed .rts-feed-body ul { margin: 0; padding-left: 1.1em; }',
     '.rts-feed .rts-feed-body li { margin: 0 0 4px; font-size: 14px; }',
     '.rts-feed .rts-feed-status, .rts-feed .rts-feed-error { margin: 0; color: var(--rts-muted); font-size: 13px; }',
@@ -2047,23 +2049,31 @@
     if (note) note.textContent = text;
   }
 
-  function quickModelLabel() {
-    var mode = quickModelMode();
-    if (mode) return mode === 'lite' ? 'Flash-Lite' : 'Auto';
-    var thread = getModel();
-    var feed = getFeedModel();
-    if (thread === DEFAULT_MODEL && feed === DEFAULT_MODEL) return 'Auto';
-    if (thread === FALLBACK_MODEL && feed === FALLBACK_MODEL) return 'Flash-Lite';
-    return 'Custom';
+  function readableModel(model) {
+    if (!model || typeof model !== 'string') return '';
+    if (model === DEFAULT_MODEL) return 'Hydrogen';
+    if (model === FALLBACK_MODEL) return 'Flash-Lite';
+    if (model === 'gemini-3.8-flash') return 'Gemini 3.8 Flash';
+    if (model === 'gemini-4-neon') return 'Gemini 4 Neon';
+    if (model === 'gemini-4-carbon') return 'Gemini 4 Carbon';
+    return model;
+  }
+
+  function quickModelChoiceFor(surface) {
+    var model = surface === 'feed' ? getFeedModel() : getModel();
+    if (model === DEFAULT_MODEL) return { label: 'Hydrogen first', next: 'lite' };
+    if (model === FALLBACK_MODEL) return { label: 'Flash-Lite only', next: 'auto' };
+    return { label: readableModel(model), next: 'auto' };
   }
 
   function renderQuickModelButton(button) {
-    var label = quickModelLabel();
-    var next = label === 'Auto' ? 'Flash-Lite' : 'Auto';
-    var caption = 'Model: ' + label;
-    if (button.textContent !== caption) button.textContent = caption;
-    button.title = 'Use ' + next + ' for future thread and feed recaps. Auto tries Hydrogen, then Flash-Lite.';
-    button.setAttribute('aria-label', 'Recap model: ' + label + '. Switch to ' + next);
+    var surface = button.getAttribute('data-rts-model-surface');
+    var choice = quickModelChoiceFor(surface);
+    var next = choice.next === 'lite' ? 'Flash-Lite only' : 'Hydrogen first';
+    if (button.textContent !== choice.label) button.textContent = choice.label;
+    button.title = 'Use ' + next + ' for future thread and feed recaps. Hydrogen first falls back to Flash-Lite if needed.';
+    button.setAttribute('aria-label', (surface === 'feed' ? 'Feed' : 'Thread') +
+      ' recap choice: ' + choice.label + '. Switch both to ' + next);
   }
 
   function syncQuickModelButtons() {
@@ -2072,15 +2082,16 @@
     for (var i = 0; i < buttons.length; i++) renderQuickModelButton(buttons[i]);
   }
 
-  function buildQuickModelButton() {
+  function buildQuickModelButton(surface) {
     var button = document.createElement('button');
     button.type = 'button';
     button.className = 'rts-quick-model';
+    button.setAttribute('data-rts-model-surface', surface === 'feed' ? 'feed' : 'thread');
     renderQuickModelButton(button);
     button.addEventListener('click', function (event) {
       event.preventDefault();
       event.stopPropagation();
-      gmSet(KEY_QUICK_MODEL_MODE, quickModelLabel() === 'Auto' ? 'lite' : 'auto');
+      gmSet(KEY_QUICK_MODEL_MODE, quickModelChoiceFor(surface).next);
       renderQuickModelButton(button);
       syncQuickModelButtons();
       registerMenus();
@@ -2125,7 +2136,7 @@
 
     top.appendChild(badge);
     top.appendChild(note);
-    top.appendChild(buildQuickModelButton());
+    top.appendChild(buildQuickModelButton('thread'));
     top.appendChild(refresh);
     top.appendChild(collapse);
 
@@ -2217,8 +2228,13 @@
     show(status, !!opts.status);
     show(bar, !!opts.loading);
     if (summary) {
-      if (opts.markdown) summary.innerHTML = renderMarkdown(opts.markdown);
-      else if (!opts.keepSummary) summary.innerHTML = '';
+      if (opts.markdown) {
+        summary.innerHTML = renderMarkdown(opts.markdown);
+        panel.dataset.rtsRecapModel = opts.recapModel || '';
+      } else if (!opts.keepSummary) {
+        summary.innerHTML = '';
+        panel.dataset.rtsRecapModel = '';
+      }
     }
     if (error) error.textContent = opts.error || '';
     show(error, !!opts.error);
@@ -2238,7 +2254,8 @@
     else if (keep && titleEl && titleEl.textContent) title = titleEl.textContent;
     renderShell(panel, {
       title: title,
-      note: message,
+      note: keep && panel.dataset.rtsRecapModel ?
+        'Showing recap by ' + readableModel(panel.dataset.rtsRecapModel) : message,
       status: message,
       loading: true,
       keepSummary: !!keep
@@ -2248,9 +2265,9 @@
   function summaryNote(rec, fromCache) {
     var parts = ['Not a mod comment'];
     if (rec && rec.sourceNote) parts.push(rec.sourceNote);
-    if (rec && rec.model) parts.push(rec.model);
+    if (rec && rec.model) parts.push('Written by ' + readableModel(rec.model));
     if (rec && rec.fallbackFrom) {
-      parts.push(rec.fallbackFrom + (rec.fallbackReason === 'overload' ? ' was busy' :
+      parts.push(readableModel(rec.fallbackFrom) + (rec.fallbackReason === 'overload' ? ' was busy' :
         rec.fallbackReason === 'unavailable' ? ' was unavailable' : ' hit a rate or quota limit'));
     }
     if (fromCache && rec && rec.cachedAt) parts.push(ageLabel(rec.cachedAt));
@@ -2261,7 +2278,8 @@
     renderShell(panel, {
       title: headerText(rec.commentCount),
       note: summaryNote(rec, fromCache),
-      markdown: rec.markdown
+      markdown: rec.markdown,
+      recapModel: rec.model
     });
     panel.dataset.state = 'ready';
   }
@@ -2292,7 +2310,8 @@
     }
     renderShell(panel, {
       title: panel.querySelector('.rts-title') ? panel.querySelector('.rts-title').textContent : 'TL;DR of the discussion',
-      note: 'Not a mod comment',
+      note: keepSummary && panel.dataset.rtsRecapModel ?
+        'Showing recap by ' + readableModel(panel.dataset.rtsRecapModel) : 'Not a mod comment',
       error: message,
       actionLabel: actionLabel,
       onAction: onAction,
@@ -2449,11 +2468,15 @@
         return;
       }
       renderLoading(panel, 'Writing the TL;DR…', thread.commentCount, hadPreview);
-      if (thread.sourceNote) setNote(panel, 'Not a mod comment · ' + thread.sourceNote);
+      if (thread.sourceNote && !(hadPreview && panel.dataset.rtsRecapModel)) {
+        setNote(panel, 'Not a mod comment · ' + thread.sourceNote);
+      }
       var generated = await callGemini(thread, key, model, function (message) {
         if (!stillRunning()) return;
         renderLoading(panel, message, thread.commentCount, true);
-        if (thread.sourceNote) setNote(panel, 'Not a mod comment · ' + thread.sourceNote);
+        if (thread.sourceNote && !(hadPreview && panel.dataset.rtsRecapModel)) {
+          setNote(panel, 'Not a mod comment · ' + thread.sourceNote);
+        }
       }, !opts.force, undefined, false, undefined, stillRunning);
       if (!stillRunning()) return;
       var raw = generated.text;
@@ -2924,7 +2947,7 @@
     var top = document.createElement('div');
     top.className = 'rts-feed-top';
     top.appendChild(toggle);
-    top.appendChild(buildQuickModelButton());
+    top.appendChild(buildQuickModelButton('feed'));
     box.appendChild(top);
     box.appendChild(body);
     // Bubble phase, so the collapse button still receives the tap. Stopping
@@ -2969,6 +2992,12 @@
     var body = box.querySelector('.rts-feed-body');
     if (!body) return;
     body.innerHTML = renderMarkdown(rec.markdown || '');
+    if (rec.model) {
+      var writer = document.createElement('p');
+      writer.className = 'rts-feed-writer';
+      writer.textContent = 'Written by ' + readableModel(rec.model);
+      body.appendChild(writer);
+    }
   }
 
   function showFeedError(box, message, onRetry) {
@@ -4848,6 +4877,7 @@
       modelCooldown: modelCooldown,
       nextPacificQuotaReset: nextPacificQuotaReset,
       buildQuickModelButton: buildQuickModelButton,
+      fillFeedBox: fillFeedBox,
       summaryNote: summaryNote,
       SMALL_THREAD_COMMENTS: SMALL_THREAD_COMMENTS,
       CACHE_TTL_MS: CACHE_TTL_MS,
