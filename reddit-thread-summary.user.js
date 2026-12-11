@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Reddit Thread Summary
 // @namespace    https://github.com/mongkokman91/reddit-thread-summary
-// @version      1.1.32
+// @version      1.1.33
 // @description  AI TL;DR at the top of a Reddit thread, plus a short AI recap under posts in feeds.
 // @author       mongkokman91
 // @license      MIT
@@ -244,6 +244,8 @@
     '  cursor: pointer;',
     '}',
     '#rts-panel[data-collapsed="true"] .rts-body { display: none !important; }',
+    '#rts-panel[data-collapsed="true"] .rts-collapse { width: auto; padding: 0 8px; font-size: 12px; white-space: nowrap; }',
+    '#rts-panel[data-rts-placement="after"] { z-index: auto; scroll-margin-top: 96px; }',
     '#rts-panel .rts-hidden { display: none !important; }',
     '#rts-panel .rts-status { margin: 0 0 8px; color: var(--rts-muted); }',
     '#rts-panel .rts-bar {',
@@ -474,7 +476,7 @@
     if (typeof rec === 'string') {
       try { rec = JSON.parse(rec); } catch (err) { rec = null; }
     }
-    if (!rec || typeof rec !== 'object' || !rec.markdown || !rec.cachedAt) return null;
+    if (!rec || typeof rec !== 'object' || typeof rec.markdown !== 'string' || !rec.markdown.trim() || !rec.cachedAt) return null;
     if (staleNameRecap(rec) || Date.now() - rec.cachedAt > CACHE_TTL_MS) {
       gmDelete(key);
       return null;
@@ -1765,7 +1767,15 @@
   // shreddit-post custom element. Old Reddit, and the older m.reddit template,
   // use #siteTable plus .commentarea. The 2020-era React UI used
   // data-test-id="post-content". The card is inserted before the post so it
-  // sits at the top of the thread column, in normal flow.
+  // sits in normal flow. On narrow Shreddit pages its subreddit and post
+  // controls come first; the recap stays immediately before the discussion.
+  function shredditRecapPosition(doc) {
+    try {
+      if (doc.defaultView && doc.defaultView.matchMedia('(max-width: 767px)').matches) return 'after';
+    } catch (err) { /* unsupported viewport API */ }
+    return 'before';
+  }
+
   function findAnchor(doc, postId, allowUnverified) {
     var posts = doc.querySelectorAll('shreddit-post');
     var blankPost = null;
@@ -1773,7 +1783,7 @@
     for (var i = 0; i < posts.length; i++) {
       var postIdOnEl = elementPostId(posts[i]);
       if (postIdOnEl && postIdOnEl === postId && posts[i].parentElement) {
-        return { position: 'before', node: posts[i] };
+        return { position: shredditRecapPosition(doc), node: posts[i] };
       }
       if (postIdOnEl && postIdOnEl !== postId) conflicting = true;
       if (!postIdOnEl && !blankPost) blankPost = posts[i];
@@ -1799,7 +1809,7 @@
     }
 
     if (allowUnverified && !conflicting && blankPost && blankPost.parentElement && posts.length === 1) {
-      return { position: 'before', node: blankPost };
+      return { position: shredditRecapPosition(doc), node: blankPost };
     }
     return null;
   }
@@ -1843,14 +1853,15 @@
 
   function placePanel(panel, anchor) {
     if (!panel || !anchor || !anchor.node) return;
-    if (anchor.position === 'before') {
+    panel.setAttribute('data-rts-placement', anchor.position);
+    if (anchor.position === 'before' || anchor.position === 'after') {
       var parent = anchor.node.parentElement;
       if (!parent) return;
-      if (panel.parentElement === parent && panel.nextElementSibling === anchor.node) {
-        syncGridColumn(panel, anchor.node);
-        return;
+      var after = anchor.position === 'after';
+      var adjacent = after ? panel.previousElementSibling : panel.nextElementSibling;
+      if (panel.parentElement !== parent || adjacent !== anchor.node) {
+        parent.insertBefore(panel, after ? anchor.node.nextSibling : anchor.node);
       }
-      parent.insertBefore(panel, anchor.node);
       syncGridColumn(panel, anchor.node);
       return;
     }
@@ -1863,8 +1874,8 @@
     var button = panel.querySelector('.rts-collapse');
     if (!button) return;
     button.setAttribute('aria-expanded', collapsed ? 'false' : 'true');
-    button.textContent = collapsed ? '▸' : '▾';
-    button.setAttribute('aria-label', collapsed ? 'Expand summary' : 'Collapse summary');
+    button.textContent = collapsed ? '▸ Show recap' : '▾';
+    button.setAttribute('aria-label', collapsed ? 'Show recap' : 'Collapse recap');
   }
 
   function show(el, visible) {
@@ -1970,6 +1981,9 @@
     status.className = 'rts-status rts-hidden';
     var summary = document.createElement('div');
     summary.className = 'rts-summary';
+    var feedback = document.createElement('div');
+    feedback.className = 'rts-feedback';
+    feedback.setAttribute('aria-live', 'polite');
     var error = document.createElement('p');
     error.className = 'rts-error rts-hidden';
     error.setAttribute('role', 'alert');
@@ -1977,15 +1991,18 @@
     action.type = 'button';
     action.className = 'rts-action rts-hidden';
 
-    body.appendChild(bar);
-    body.appendChild(status);
+    // Progress and retry stay accessible even if only the recap was collapsed.
+    feedback.appendChild(bar);
+    feedback.appendChild(status);
+    feedback.appendChild(error);
+    feedback.appendChild(action);
     body.appendChild(summary);
-    body.appendChild(error);
-    body.appendChild(action);
 
     panel.appendChild(top);
     panel.appendChild(title);
+    panel.appendChild(feedback);
     panel.appendChild(body);
+    setCollapsed(panel, collapsedPref());
 
     function toggle() {
       var next = panel.getAttribute('data-collapsed') !== 'true';
@@ -2049,7 +2066,6 @@
     show(action, !!opts.actionLabel);
     panel.setAttribute('aria-busy', opts.loading ? 'true' : 'false');
     if (opts.forceOpen) setCollapsed(panel, false);
-    else setCollapsed(panel, collapsedPref());
   }
 
   function renderLoading(panel, message, count, keep) {
@@ -2189,6 +2205,7 @@
     abortLive();
     panel.dataset.postId = postId;
     panel.dataset.state = 'loading';
+    setCollapsed(panel, !opts.force && collapsedPref());
     applyTheme(panel);
 
     var model = getModel();
@@ -2230,9 +2247,8 @@
     var summaryTimer = setTimeout(function () {
       if (!alive || my !== runToken) return;
       alive = false;
-      abortLive(true);
-      if (!panel.isConnected || panel.dataset.postId !== postId) return;
-      if (panel.dataset.state === 'ready') return;
+      abortLive(); // Don't cancel independent feed recaps/digests.
+      if (panel.dataset.postId !== postId || panel.dataset.state === 'ready') return;
       renderProblem(panel, {
         type: 'timeout',
         message: 'The summary took too long. Try again.'
@@ -4677,6 +4693,12 @@
       extractGeminiText: extractGeminiText,
       thinkingConfigFor: thinkingConfigFor,
       findAnchor: findAnchor,
+      placePanel: placePanel,
+      buildPanel: buildPanel,
+      setCollapsed: setCollapsed,
+      renderLoading: renderLoading,
+      renderReady: renderReady,
+      renderProblem: renderProblem,
       elementPostId: elementPostId,
       readCache: readCache,
       writeCache: writeCache,
