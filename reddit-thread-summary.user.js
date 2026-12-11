@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Reddit Thread Summary
 // @namespace    https://github.com/mongkokman91/reddit-thread-summary
-// @version      1.1.31
+// @version      1.1.32
 // @description  AI TL;DR at the top of a Reddit thread, plus a short AI recap under posts in feeds.
 // @author       mongkokman91
 // @license      MIT
@@ -51,15 +51,15 @@
 (function () {
   'use strict';
 
-  // Newest Flash on the free tier. About 20 requests a day. When it returns
-  // 429, the same summary is retried on FALLBACK_MODEL (about 500 a day).
-  var DEFAULT_MODEL = 'gemini-3.8-flash';
+  // Hydrogen is first choice for new recaps; Flash-Lite is the sole fallback.
+  var DEFAULT_MODEL = 'gemini-4-hydrogen';
   var FALLBACK_MODEL = 'gemini-3.5-flash-lite';
-  var SESSION_38 = 'rts.flash38Exhausted';
+  var KEY_MODEL_COOLDOWN = 'rts.modelCooldown.';
+  var modelCooldowns = Object.create(null);
   var MODEL_PRESETS = [
     { id: 'gemini-3.8-flash', label: 'Use gemini-3.8-flash (free, ~20/day)' },
     { id: 'gemini-3.5-flash-lite', label: 'Use gemini-3.5-flash-lite (free, ~500/day)' },
-    { id: 'gemini-4-hydrogen', label: 'Use gemini-4-hydrogen (free, ~20/day)' },
+    { id: 'gemini-4-hydrogen', label: 'Use gemini-4-hydrogen (default, free tier)' },
     { id: 'gemini-4-neon', label: 'Use gemini-4-neon (paid)' },
     { id: 'gemini-4-carbon', label: 'Use gemini-4-carbon (paid)' }
   ];
@@ -69,6 +69,7 @@
   var CACHE_MAX = 40;
   var KEY_API = 'rts.apiKey';
   var KEY_MODEL = 'rts.model';
+  var KEY_QUICK_MODEL_MODE = 'rts.quickModelMode';
   var KEY_COLLAPSED = 'rts.collapsed';
   var KEY_INDEX = 'rts.cacheIndex';
   var KEY_FEED_ON = 'rts.feedOn';
@@ -87,9 +88,9 @@
   var REQUEST_TIMEOUT_MS = 30000;
   var OVERLOAD_RETRY_MS = 2000;
   var OVERLOAD_COOLDOWN_MS = 10 * 60 * 1000;
-  var KEY_BUSY_UNTIL = 'rts.modelBusyUntil';
   var FEED_JSON_CONCURRENCY = 2;
   var FEED_GEMINI_GAP_MS = 6000;
+  var FEED_HYDROGEN_GAP_MS = 12500;
   var FEED_DWELL_MS = 1000;
   var PROMPT_FLAG = 'rts-key-prompted';
   var MODEL_RE = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,80}$/;
@@ -311,6 +312,13 @@
     '  --rts-border: #343a42; --rts-accent: #9db0ff; --rts-chip: #262b33; --rts-link: #8ecbff;',
     '}',
     '.rts-feed * { box-sizing: border-box; }',
+    '#rts-panel .rts-quick-model, .rts-feed .rts-quick-model {',
+    '  appearance: none; border: 1px solid var(--rts-muted); color: inherit; background: transparent;',
+    '  border-radius: 999px; padding: 0 8px; min-height: 34px; font: inherit; font-size: 11px;',
+    '  white-space: nowrap; flex: 0 0 auto; cursor: pointer;',
+    '}',
+    '#rts-panel .rts-quick-model:focus-visible, .rts-feed .rts-quick-model:focus-visible { outline: 2px solid var(--rts-accent); outline-offset: 2px; }',
+    '.rts-feed .rts-feed-top { display: flex; align-items: center; gap: 8px; }',
     '.rts-feed .rts-feed-toggle {',
     '  appearance: none; border: 0; background: transparent; color: inherit;',
     '  display: flex; align-items: center; gap: 8px; width: 100%;',
@@ -425,7 +433,19 @@
     return typeof value === 'string' ? value.trim() : '';
   }
 
+  function quickModelMode() {
+    var mode = gmGet(KEY_QUICK_MODEL_MODE, '');
+    return mode === 'auto' || mode === 'lite' ? mode : '';
+  }
+
+  function quickModelChoice() {
+    var mode = quickModelMode();
+    return mode === 'lite' ? FALLBACK_MODEL : mode === 'auto' ? DEFAULT_MODEL : '';
+  }
+
   function getModel() {
+    var quick = quickModelChoice();
+    if (quick) return quick;
     var value = gmGet(KEY_MODEL, DEFAULT_MODEL);
     if (typeof value !== 'string') return DEFAULT_MODEL;
     value = value.trim();
@@ -505,11 +525,14 @@
     return value !== false && value !== 'false';
   }
 
-  function getFeedModel() {
-    var value = gmGet(KEY_FEED_MODEL, FALLBACK_MODEL);
-    if (typeof value !== 'string') return FALLBACK_MODEL;
+  function getFeedModel(fallback) {
+    var quick = !fallback && quickModelChoice();
+    if (quick) return quick;
+    var defaultModel = fallback || DEFAULT_MODEL;
+    var value = gmGet(KEY_FEED_MODEL, defaultModel);
+    if (typeof value !== 'string') return defaultModel;
     value = value.trim();
-    return MODEL_RE.test(value) ? value : FALLBACK_MODEL;
+    return MODEL_RE.test(value) ? value : defaultModel;
   }
 
   function feedCacheKey(postId) {
@@ -881,7 +904,25 @@
     return model + ' is out of requests. Switch to gemini-3.5-flash-lite (free, about 500 a day), or wait and try again.';
   }
 
-  function classifyGeminiError(status, bodyText, model) {
+  function isDailyGeminiQuota(details, message) {
+    return /per[-_ ]?day|daily|requests\s*\/\s*day/i.test(JSON.stringify(details || []) + ' ' + message);
+  }
+
+  function quotaRetryMs(details, headers) {
+    var match = /(?:^|\r?\n)retry-after\s*:\s*([^\r\n]+)/i.exec(headers || '');
+    if (match) {
+      var seconds = Number(match[1]);
+      var ms = isFinite(seconds) ? seconds * 1000 : Date.parse(match[1]) - Date.now();
+      if (isFinite(ms) && ms > 0) return ms;
+    }
+    var info = (Array.isArray(details) ? details : []).find(function (entry) {
+      return entry && typeof entry.retryDelay === 'string';
+    });
+    var delay = info && /^(\d+(?:\.\d+)?)s$/.exec(info.retryDelay);
+    return delay ? Number(delay[1]) * 1000 : 0;
+  }
+
+  function classifyGeminiError(status, bodyText, model, headers) {
     var parsed = {};
     try { parsed = JSON.parse(bodyText || '{}'); } catch (err) { parsed = {}; }
     var error = parsed.error || {};
@@ -897,13 +938,18 @@
     }
     var exhausted = isExhausted(status, statusName, message);
     var paidBlock = isFreeTierBlock(message);
-    // 3.8 Flash is the default and only has about 20 free requests a day.
-    // A 429 on that model is retried automatically on Flash-Lite.
-    if (exhausted && used === DEFAULT_MODEL && !paidBlock) {
+    var managed = used === DEFAULT_MODEL || used === 'gemini-3.8-flash';
+    var unavailable = status === 404 ||
+      (/model/i.test(message) && /not found|not supported|invalid/i.test(message));
+    if (managed && (paidBlock || exhausted || unavailable)) {
+      var reason = paidBlock || unavailable ? 'unavailable' :
+        isDailyGeminiQuota(error.details, message) ? 'daily' : 'quota';
       return {
-        type: 'quota',
+        type: reason === 'unavailable' ? 'fallback' : 'quota',
         autoRetry: true,
-        message: 'gemini-3.8-flash has used its free requests for today (about 20 a day).'
+        reason: reason,
+        retryMs: quotaRetryMs(error.details, headers),
+        message: used + (reason === 'unavailable' ? ' is unavailable.' : ' reached a free-tier limit.')
       };
     }
     if (paidBlock || exhausted) {
@@ -1562,8 +1608,8 @@
         }
         return extracted.text;
       }
-      var classified = classifyGeminiError(res.status, res.responseText || '', model);
-      if (attempt === 0) {
+      var classified = classifyGeminiError(res.status, res.responseText || '', model, res.responseHeaders);
+      if (attempt === 0 && !classified.autoRetry) {
         var body = res.responseText || '';
         var changed = false;
         if (useThinking && (classified.type === 'thinking' || /thinking/i.test(body))) {
@@ -1579,6 +1625,8 @@
       var failed = new Error(classified.message);
       failed.type = classified.type;
       failed.autoRetry = !!classified.autoRetry;
+      failed.fallbackReason = classified.reason || '';
+      failed.retryMs = classified.retryMs || 0;
       failed.overloaded = !!classified.overloaded;
       throw failed;
     }
@@ -1587,33 +1635,61 @@
     throw gaveUp;
   }
 
-  function flash38Exhausted() {
-    try { return sessionStorage.getItem(SESSION_38) === '1'; } catch (err) { return false; }
-  }
-
-  function markFlash38Exhausted() {
-    try { sessionStorage.setItem(SESSION_38, '1'); } catch (err) { /* ignore */ }
-  }
-
-  function clearFlash38Exhausted() {
-    try { sessionStorage.removeItem(SESSION_38); } catch (err) { /* ignore */ }
-  }
-
   function delay(ms) {
     return new Promise(function (resolve) { setTimeout(resolve, ms); });
   }
 
+  function nextPacificQuotaReset(now) {
+    try {
+      var format = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Los_Angeles', year: 'numeric', month: '2-digit', day: '2-digit' });
+      var current = format.format(now);
+      var lo = Math.floor(now / 60000);
+      var hi = lo + 26 * 60;
+      while (hi - lo > 1) {
+        var mid = Math.floor((lo + hi) / 2);
+        if (format.format(mid * 60000) === current) lo = mid;
+        else hi = mid;
+      }
+      return hi * 60000 + 5000;
+    } catch (err) {
+      return now + 24 * 60 * 60 * 1000;
+    }
+  }
+
+  function modelCooldown(model) {
+    var local = modelCooldowns[model];
+    var stored = gmGet(KEY_MODEL_COOLDOWN + model, null);
+    var record = stored && (!local || stored.until >= local.until) ? stored : local;
+    return record && isFinite(record.until) && record.until > Date.now() ? record : null;
+  }
+
+  function markModelCooldown(model, reason, retryMs) {
+    if (model === FALLBACK_MODEL) return;
+    var now = Date.now();
+    var wait = reason === 'unavailable' ? 30 * 60 * 1000 :
+      reason === 'overload' ? OVERLOAD_COOLDOWN_MS :
+      Math.max(60000, Math.min(24 * 60 * 60 * 1000, retryMs || 0));
+    var until = reason === 'daily' ? nextPacificQuotaReset(now) : now + wait;
+    var existing = modelCooldown(model);
+    if (existing && existing.until >= until) return;
+    var record = { reason: reason, until: until };
+    modelCooldowns[model] = record;
+    gmSet(KEY_MODEL_COOLDOWN + model, record);
+  }
+
+  function clearModelCooldown(model) {
+    delete modelCooldowns[model];
+    gmDelete(KEY_MODEL_COOLDOWN + model);
+  }
+
+  // Internal helpers also used by existing offline fixtures.
   function modelBusy() {
-    var until = Number(gmGet(KEY_BUSY_UNTIL, 0));
-    return isFinite(until) && until > Date.now();
+    var record = modelCooldown(DEFAULT_MODEL);
+    return !!record && record.reason === 'overload';
   }
 
   function markModelBusy() {
-    gmSet(KEY_BUSY_UNTIL, Date.now() + OVERLOAD_COOLDOWN_MS);
-  }
-
-  function clearModelBusy() {
-    gmSet(KEY_BUSY_UNTIL, 0);
+    markModelCooldown(DEFAULT_MODEL, 'overload', 0);
   }
 
   function isOverloadError(err) {
@@ -1627,13 +1703,12 @@
       return await generateWithModel(thread, key, model, systemText, feed, userOverride);
     } catch (err) {
       if (!isOverloadError(err)) throw err;
-      if (model === DEFAULT_MODEL) markModelBusy();
       if (onStatus) onStatus(model + ' is busy. Retrying…');
       await delay(OVERLOAD_RETRY_MS);
       try {
         return await generateWithModel(thread, key, model, systemText, feed, userOverride);
       } catch (again) {
-        if (again) again.overloaded = true;
+        if (again && isOverloadError(again)) again.overloaded = true;
         throw again || err;
       }
     }
@@ -1645,42 +1720,24 @@
     var model = requested;
     var skipped = '';
     var reason = '';
-    var skipBecauseBusy = requested === DEFAULT_MODEL && modelBusy();
-    var skipBecauseQuota = allowSessionFallback && requested === DEFAULT_MODEL && flash38Exhausted();
-    if (skipBecauseBusy || skipBecauseQuota) {
+    // Both feeds and manual refreshes respect the same per-model cooldown.
+    var cooldown = requested !== FALLBACK_MODEL && modelCooldown(requested);
+    if (cooldown) {
       model = FALLBACK_MODEL;
       skipped = requested;
-      reason = skipBecauseBusy ? 'overload' : 'quota';
-      if (onStatus) {
-        onStatus(skipBecauseBusy
-          ? 'gemini-3.8-flash was busy. Using gemini-3.5-flash-lite…'
-          : 'gemini-3.8-flash already hit its free-tier limit. Using gemini-3.5-flash-lite…');
-      }
+      reason = cooldown.reason === 'daily' ? 'quota' : cooldown.reason;
+      if (onStatus) onStatus(requested + ' is cooling down. Using ' + FALLBACK_MODEL + '…');
     }
     try {
       var text = await generateOnceOrRetryOverload(thread, key, model, systemText, feed, onStatus, userOverride);
-      if (model === DEFAULT_MODEL) {
-        clearFlash38Exhausted();
-        clearModelBusy();
-      }
       return { text: text, model: model, fallbackFrom: skipped, fallbackReason: reason };
     } catch (err) {
-      var switchModel = model !== FALLBACK_MODEL && (isOverloadError(err) || (err && err.autoRetry));
-      if (!switchModel) throw err;
-      var why = err && err.autoRetry && !isOverloadError(err) ? 'quota' : 'overload';
-      if (why === 'quota') markFlash38Exhausted();
-      if (why === 'overload') markModelBusy();
-      if (onStatus) {
-        onStatus(why === 'overload'
-          ? 'Retry failed. Trying gemini-3.5-flash-lite…'
-          : 'gemini-3.8-flash is out of free requests. Trying gemini-3.5-flash-lite…');
-      }
-      try {
-        var retry = await generateOnceOrRetryOverload(thread, key, FALLBACK_MODEL, systemText, feed, onStatus, userOverride);
-        return { text: retry, model: FALLBACK_MODEL, fallbackFrom: model, fallbackReason: why };
-      } catch (fallbackErr) {
-        throw fallbackErr || err;
-      }
+      if (model === FALLBACK_MODEL || !(isOverloadError(err) || (err && err.autoRetry))) throw err;
+      var why = err && err.autoRetry ? err.fallbackReason || 'quota' : 'overload';
+      markModelCooldown(model, why, err && err.retryMs);
+      if (onStatus) onStatus(model + ' could not finish this recap. Using ' + FALLBACK_MODEL + '…');
+      var retry = await generateOnceOrRetryOverload(thread, key, FALLBACK_MODEL, systemText, feed, onStatus, userOverride);
+      return { text: retry, model: FALLBACK_MODEL, fallbackFrom: model, fallbackReason: why === 'daily' ? 'quota' : why };
     }
   }
 
@@ -1820,6 +1877,48 @@
     if (note) note.textContent = text;
   }
 
+  function quickModelLabel() {
+    var mode = quickModelMode();
+    if (mode) return mode === 'lite' ? 'Flash-Lite' : 'Auto';
+    var thread = getModel();
+    var feed = getFeedModel();
+    if (thread === DEFAULT_MODEL && feed === DEFAULT_MODEL) return 'Auto';
+    if (thread === FALLBACK_MODEL && feed === FALLBACK_MODEL) return 'Flash-Lite';
+    return 'Custom';
+  }
+
+  function renderQuickModelButton(button) {
+    var label = quickModelLabel();
+    var next = label === 'Auto' ? 'Flash-Lite' : 'Auto';
+    var caption = 'Model: ' + label;
+    if (button.textContent !== caption) button.textContent = caption;
+    button.title = 'Use ' + next + ' for future thread and feed recaps. Auto tries Hydrogen, then Flash-Lite.';
+    button.setAttribute('aria-label', 'Recap model: ' + label + '. Switch to ' + next);
+  }
+
+  function syncQuickModelButtons() {
+    if (typeof document === 'undefined') return;
+    var buttons = document.querySelectorAll('.rts-quick-model');
+    for (var i = 0; i < buttons.length; i++) renderQuickModelButton(buttons[i]);
+  }
+
+  function buildQuickModelButton() {
+    var button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'rts-quick-model';
+    renderQuickModelButton(button);
+    button.addEventListener('click', function (event) {
+      event.preventDefault();
+      event.stopPropagation();
+      gmSet(KEY_QUICK_MODEL_MODE, quickModelLabel() === 'Auto' ? 'lite' : 'auto');
+      renderQuickModelButton(button);
+      syncQuickModelButtons();
+      registerMenus();
+      // A mode flip changes the next recap. It never refreshes all visible cards.
+    });
+    return button;
+  }
+
   function buildPanel() {
     var panel = document.createElement('section');
     panel.id = 'rts-panel';
@@ -1853,6 +1952,7 @@
 
     top.appendChild(badge);
     top.appendChild(note);
+    top.appendChild(buildQuickModelButton());
     top.appendChild(refresh);
     top.appendChild(collapse);
 
@@ -1971,9 +2071,8 @@
     if (rec && rec.sourceNote) parts.push(rec.sourceNote);
     if (rec && rec.model) parts.push(rec.model);
     if (rec && rec.fallbackFrom) {
-      parts.push(rec.fallbackReason === 'overload'
-        ? rec.fallbackFrom + ' was busy'
-        : rec.fallbackFrom + ' hit its daily limit');
+      parts.push(rec.fallbackFrom + (rec.fallbackReason === 'overload' ? ' was busy' :
+        rec.fallbackReason === 'unavailable' ? ' was unavailable' : ' hit a rate or quota limit'));
     }
     if (fromCache && rec && rec.cachedAt) parts.push(ageLabel(rec.cachedAt));
     return parts.join(' · ');
@@ -2040,6 +2139,10 @@
       return false;
     }
     gmSet(KEY_API, next);
+    if (next !== current) {
+      clearModelCooldown(DEFAULT_MODEL);
+      clearModelCooldown('gemini-3.8-flash');
+    }
     return true;
   }
 
@@ -2051,13 +2154,20 @@
     );
     if (entered == null) return false;
     var next = String(entered || '').trim();
-    if (!next || next.toLowerCase() === 'default') next = DEFAULT_MODEL;
+    if (!next || next.toLowerCase() === 'default') {
+      gmDelete(KEY_QUICK_MODEL_MODE);
+      gmDelete(KEY_MODEL);
+      syncQuickModelButtons();
+      return current !== DEFAULT_MODEL;
+    }
     if (!MODEL_RE.test(next)) {
       window.alert('Model ids look like ' + DEFAULT_MODEL + '.');
       return false;
     }
     if (next === current) return false;
+    gmDelete(KEY_QUICK_MODEL_MODE);
     gmSet(KEY_MODEL, next);
+    syncQuickModelButtons();
     return true;
   }
 
@@ -2222,19 +2332,22 @@
 
   function useModel(next) {
     if (!MODEL_RE.test(next) || next === getModel()) return false;
+    gmDelete(KEY_QUICK_MODEL_MODE);
     gmSet(KEY_MODEL, next);
+    syncQuickModelButtons();
     registerMenus();
     refreshCurrent();
     return true;
   }
 
   function useFlashLite() {
-    clearFlash38Exhausted();
     if (getModel() === FALLBACK_MODEL) {
       refreshCurrent();
       return;
     }
+    gmDelete(KEY_QUICK_MODEL_MODE);
     gmSet(KEY_MODEL, FALLBACK_MODEL);
+    syncQuickModelButtons();
     registerMenus();
     refreshCurrent();
   }
@@ -2619,7 +2732,11 @@
     toggle.appendChild(chevron);
     var body = document.createElement('div');
     body.className = 'rts-feed-body';
-    box.appendChild(toggle);
+    var top = document.createElement('div');
+    top.className = 'rts-feed-top';
+    top.appendChild(toggle);
+    top.appendChild(buildQuickModelButton());
+    box.appendChild(top);
     box.appendChild(body);
     // Bubble phase, so the collapse button still receives the tap. Stopping
     // here keeps the surrounding post card from opening.
@@ -2735,8 +2852,9 @@
     }
   }
 
-  function waitGeminiSlot() {
-    var slot = nextGeminiTime(Date.now(), geminiNotBefore, FEED_GEMINI_GAP_MS);
+  function waitGeminiSlot(model) {
+    var gap = model === DEFAULT_MODEL && !modelCooldown(model) ? FEED_HYDROGEN_GAP_MS : FEED_GEMINI_GAP_MS;
+    var slot = nextGeminiTime(Date.now(), geminiNotBefore, gap);
     geminiNotBefore = slot.next;
     var delay = Math.max(0, slot.at - Date.now());
     return new Promise(function (resolve) { setTimeout(resolve, delay); });
@@ -2829,9 +2947,10 @@
       var busyBox = ensureItemBox(item);
       if (busyBox && !item.quiet) showFeedLoading(busyBox);
       else if (busyBox && !(busyBox.querySelector('.rts-feed-body') || {}).textContent) showFeedLoading(busyBox);
-      await waitGeminiSlot();
+      var feedModel = getFeedModel();
+      await waitGeminiSlot(feedModel);
       if (!feedEnabled()) return;
-      var generated = await callGemini(thread, key, getFeedModel(), function () {}, false, FEED_PROMPT, true);
+      var generated = await callGemini(thread, key, feedModel, function () {}, false, FEED_PROMPT, true);
       geminiBackoffMs = 0;
       var markdown = prepareFeedSummary(generated.text, thread.authors, thread);
       if (!markdown) markdown = 'The loaded comments did not support a reliable recap.';
@@ -3255,18 +3374,25 @@
   function askForFeedModel() {
     var current = getFeedModel();
     var entered = window.prompt(
-      'Model for feed recaps. Default is ' + FALLBACK_MODEL + ' so scrolling a feed does not use the gemini-3.8-flash daily quota. Type default to reset.',
+      'Model for feed recaps. Default is ' + DEFAULT_MODEL + ', with ' + FALLBACK_MODEL + ' as the free-tier fallback. Type default to reset.',
       current
     );
     if (entered == null) return false;
     var next = String(entered || '').trim();
-    if (!next || next.toLowerCase() === 'default') next = FALLBACK_MODEL;
+    if (!next || next.toLowerCase() === 'default') {
+      gmDelete(KEY_QUICK_MODEL_MODE);
+      gmDelete(KEY_FEED_MODEL);
+      syncQuickModelButtons();
+      return current !== DEFAULT_MODEL;
+    }
     if (!MODEL_RE.test(next)) {
-      window.alert('Model ids look like ' + FALLBACK_MODEL + '.');
+      window.alert('Model ids look like ' + DEFAULT_MODEL + '.');
       return false;
     }
     if (next === current) return false;
+    gmDelete(KEY_QUICK_MODEL_MODE);
     gmSet(KEY_FEED_MODEL, next);
+    syncQuickModelButtons();
     return true;
   }
 
@@ -4022,7 +4148,7 @@
         status.textContent = coverage + ' Writing answer…';
         await waitGeminiSlot();
         if (!current()) return;
-        var result = await callGemini({}, key, getFeedModel(), function () {}, false, ASK_SYSTEM_PROMPT, true, questionSource(question, posts));
+        var result = await callGemini({}, key, getFeedModel(FALLBACK_MODEL), function () {}, false, ASK_SYSTEM_PROMPT, true, questionSource(question, posts));
         if (!current()) return;
         var text = stripModelChrome(result.text || '').trim();
         if (!text) throw new Error('Gemini returned no answer.');
@@ -4308,7 +4434,7 @@
         commentsText: '',
         authors: [],
         sourceNote: ''
-      }, key, getFeedModel(), function (message) {
+      }, key, getFeedModel(FALLBACK_MODEL), function (message) {
         if (alive && my === digestToken) showDigestStatus(box, message);
       }, false, DIGEST_PROMPT, true, digestSource(info, posts));
       if (!alive || my !== digestToken) return;
@@ -4528,6 +4654,11 @@
       DEFAULT_MODEL: DEFAULT_MODEL,
       FALLBACK_MODEL: FALLBACK_MODEL,
       MODEL_PRESETS: MODEL_PRESETS,
+      getModel: getModel,
+      getFeedModel: getFeedModel,
+      modelCooldown: modelCooldown,
+      nextPacificQuotaReset: nextPacificQuotaReset,
+      buildQuickModelButton: buildQuickModelButton,
       summaryNote: summaryNote,
       SMALL_THREAD_COMMENTS: SMALL_THREAD_COMMENTS,
       CACHE_TTL_MS: CACHE_TTL_MS,
