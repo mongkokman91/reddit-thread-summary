@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Reddit Thread Summary
 // @namespace    https://github.com/mongkokman91/reddit-thread-summary
-// @version      1.1.35
+// @version      1.1.36
 // @description  AI TL;DR at the top of a Reddit thread, plus a short AI recap under posts in feeds.
 // @author       mongkokman91
 // @license      MIT
@@ -1793,6 +1793,8 @@
   // sits in normal flow. On a narrow Shreddit thread use the visible title
   // boundary, below Reddit's own community row, or the safe after-post fallback.
   var mobilePlacementChecks = new WeakMap();
+  var MOBILE_TITLE_SLOT = 'rts-thread-recap-before-title';
+  var mobileTitleSlot = null;
 
   function isNarrowThread(doc) {
     try { return !!(doc.defaultView && doc.defaultView.matchMedia('(max-width: 767px)').matches); }
@@ -1822,6 +1824,38 @@
     return null;
   }
 
+  // The native title slot can live in a horizontal flex wrapper. Don't add
+  // the recap to that same row. Find its top-level shadow child and give the
+  // recap a separate normal-flow slot immediately before it.
+  function nativeTitleBoundary(post, title) {
+    var root = post.shadowRoot;
+    var assigned = title.assignedSlot;
+    if (!root || !assigned || assigned.name !== 'title' || assigned.getRootNode() !== root) return null;
+    var boundary = assigned;
+    while (boundary.parentNode && boundary.parentNode !== root) boundary = boundary.parentNode;
+    return boundary.parentNode === root ? { root: root, boundary: boundary } : null;
+  }
+
+  function clearMobileTitleSlot() {
+    if (!mobileTitleSlot) return;
+    if (mobileTitleSlot.parentNode) mobileTitleSlot.parentNode.removeChild(mobileTitleSlot);
+    mobileTitleSlot = null;
+  }
+
+  function slotForMobileTitle(shadow, doc) {
+    if (mobileTitleSlot && mobileTitleSlot.parentNode === shadow.root &&
+        mobileTitleSlot.nextSibling === shadow.boundary) return mobileTitleSlot;
+    clearMobileTitleSlot();
+    if (shadow.root.querySelector('slot[name="' + MOBILE_TITLE_SLOT + '"]')) return null;
+    var slot = doc.createElement('slot');
+    slot.name = MOBILE_TITLE_SLOT;
+    slot.style.display = 'block';
+    slot.style.minWidth = '0';
+    shadow.root.insertBefore(slot, shadow.boundary);
+    mobileTitleSlot = slot;
+    return slot;
+  }
+
   function shredditThreadAnchor(doc, post) {
     if (!isNarrowThread(doc)) return { position: 'before', node: post };
     var fallback = { position: 'after', node: post };
@@ -1830,6 +1864,7 @@
     var row = subredditRow(post);
     if (!title || !row) return fallback;
 
+    var shadow = nativeTitleBoundary(post, title);
     var node = title;
     while (node.parentElement && node.parentElement !== post &&
            node.getAttribute('slot') !== 'title') node = node.parentElement;
@@ -1852,9 +1887,10 @@
       if (!rowRect || !titleRect || rowRect.bottom > titleRect.top + 1) return fallback;
       var failed = mobilePlacementChecks.get(post);
       if (failed && failed.node === node && failed.row === row &&
+          failed.boundary === (shadow && shadow.boundary) &&
           (failed.tries >= 3 || failed.retryAt > Date.now())) return fallback;
     }
-    return { position: 'before-title', node: node, slot: slot, post: post, title: title, row: row };
+    return { position: 'before-title', node: node, slot: slot, shadow: shadow, post: post, title: title, row: row };
   }
 
   function findAnchor(doc, postId, allowUnverified) {
@@ -1936,30 +1972,45 @@
     if (!panel || !anchor || !anchor.node) return;
     if (anchor.position === 'before-title') {
       var insertionParent = anchor.node.parentElement;
+      var shadow = anchor.shadow;
+      var slotIntact = !shadow || (mobileTitleSlot && mobileTitleSlot.parentNode === shadow.root &&
+        mobileTitleSlot.nextSibling === shadow.boundary && panel.assignedSlot === mobileTitleSlot);
       if (panel.parentElement === insertionParent && panel.nextElementSibling === anchor.node &&
-          panel.getAttribute('data-rts-placement') === 'before-title') return;
-      panel.setAttribute('data-rts-placement', 'before-title');
-      if (anchor.slot) panel.setAttribute('slot', anchor.slot);
-      else panel.removeAttribute('slot');
-      panel.style.gridColumn = '';
-      insertionParent.insertBefore(panel, anchor.node);
-      // Browser layout, not a guess about closed shadow roots, decides whether
-      // the title slot accepted the recap in a non-overlapping vertical row.
-      var rect = positiveRect(panel);
-      var row = positiveRect(anchor.row);
-      var title = positiveRect(anchor.title);
-      var postBox = positiveRect(anchor.post);
-      if (rect && row && title && postBox && rect.top >= row.bottom - 1 &&
-          rect.bottom <= title.top + 1 && rect.width >= postBox.width * 0.75 &&
-          rect.left >= postBox.left - 1 && rect.right <= postBox.right + 1) {
-        mobilePlacementChecks.delete(anchor.post);
-        return;
+          panel.getAttribute('data-rts-placement') === 'before-title' && slotIntact) return;
+      var requestedSlot = null;
+      if (shadow) requestedSlot = slotForMobileTitle(shadow, panel.ownerDocument);
+      else clearMobileTitleSlot();
+      // If the named shadow slot could not be installed, do not compete with
+      // another slot in that root. Keep native controls reachable below.
+      if (insertionParent && (!shadow || requestedSlot)) {
+        panel.setAttribute('data-rts-placement', 'before-title');
+        var slotName = requestedSlot ? requestedSlot.name : anchor.slot;
+        if (slotName) panel.setAttribute('slot', slotName);
+        else panel.removeAttribute('slot');
+        panel.style.gridColumn = '';
+        insertionParent.insertBefore(panel, anchor.node);
+        // Measure browser layout after slot assignment rather than assuming a
+        // site's shadow layout remains unchanged across all Reddit variants.
+        var rect = positiveRect(panel);
+        var row = positiveRect(anchor.row);
+        var title = positiveRect(anchor.title);
+        var postBox = positiveRect(anchor.post);
+        if ((!requestedSlot || panel.assignedSlot === requestedSlot) && rect && row && title && postBox &&
+            rect.top >= row.bottom - 1 && rect.bottom <= title.top + 1 && rect.width >= postBox.width * 0.75 &&
+            rect.left >= postBox.left - 1 && rect.right <= postBox.right + 1) {
+          mobilePlacementChecks.delete(anchor.post);
+          return;
+        }
       }
+      var boundary = shadow && shadow.boundary;
       var previous = mobilePlacementChecks.get(anchor.post);
-      var tries = previous && previous.node === anchor.node && previous.row === anchor.row ? previous.tries : 0;
-      mobilePlacementChecks.set(anchor.post, { node: anchor.node, row: anchor.row, tries: tries + 1, retryAt: Date.now() + 2500 });
+      var tries = previous && previous.node === anchor.node && previous.row === anchor.row &&
+        previous.boundary === boundary ? previous.tries : 0;
+      mobilePlacementChecks.set(anchor.post, { node: anchor.node, row: anchor.row, boundary: boundary,
+        tries: tries + 1, retryAt: Date.now() + 2500 });
       anchor = { position: 'after', node: anchor.post };
     }
+    clearMobileTitleSlot();
     panel.removeAttribute('slot');
     panel.setAttribute('data-rts-placement', anchor.position);
     if (anchor.position === 'before' || anchor.position === 'after') {
@@ -2143,6 +2194,7 @@
   }
 
   function removePanel() {
+    clearMobileTitleSlot();
     if (!panelEl) return;
     if (!panelEl.parentElement && !panelEl.dataset.postId && !panelEl.dataset.state) return;
     runToken += 1;
@@ -4816,6 +4868,7 @@
       findAnchor: findAnchor,
       placePanel: placePanel,
       buildPanel: buildPanel,
+      removePanel: removePanel,
       setCollapsed: setCollapsed,
       renderLoading: renderLoading,
       renderReady: renderReady,
