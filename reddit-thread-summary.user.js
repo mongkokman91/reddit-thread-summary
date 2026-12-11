@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Reddit Thread Summary
 // @namespace    https://github.com/mongkokman91/reddit-thread-summary
-// @version      1.1.33
+// @version      1.1.34
 // @description  AI TL;DR at the top of a Reddit thread, plus a short AI recap under posts in feeds.
 // @author       mongkokman91
 // @license      MIT
@@ -85,6 +85,9 @@
   var FEED_MIN_COMMENTS = 1;
   var MIN_DISCUSSION_COMMENTS = 2;
   var SUMMARY_TIMEOUT_MS = 180000;
+  var THREAD_DEADLINE_MS = 60000;
+  var THREAD_READ_TIMEOUT_MS = 9000;
+  var THREAD_MODEL_TIMEOUT_MS = 15000;
   var REQUEST_TIMEOUT_MS = 30000;
   var OVERLOAD_RETRY_MS = 2000;
   var OVERLOAD_COOLDOWN_MS = 10 * 60 * 1000;
@@ -407,6 +410,7 @@
   var panelEl = null;
   var runToken = 0;
   var liveRequests = [];
+  var activeThreadRun = 0;
   var syncTimer = 0;
   var booted = false;
   var watchUrl = '';
@@ -1314,10 +1318,12 @@
       }
       var settled = false;
       var raw = null;
+      var liveHandle = null;
       function finish(ok, value) {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
+        if (liveHandle) liveRequests = liveRequests.filter(function (handle) { return handle !== liveHandle; });
         if (ok) resolve(value);
         else reject(value);
       }
@@ -1329,8 +1335,10 @@
         finish(false, err);
       }
       var timer = setTimeout(function () {
-        try { if (raw && raw.abort) raw.abort(); } catch (err) { /* ignore */ }
+        // Some managers invoke onabort synchronously; record the actual
+        // timeout first so it can use the free fallback instead of cancelling.
         fail('timeout', 'The request timed out. Try again.');
+        try { if (raw && raw.abort) raw.abort(); } catch (err) { /* ignore */ }
       }, limit);
       try {
         raw = GM_xmlhttpRequest({
@@ -1349,14 +1357,15 @@
         fail('network', 'Couldn\'t start the request.');
         return;
       }
-      if (raw && raw.abort) {
-        liveRequests.push({
+      if (!settled && raw && raw.abort) {
+        liveHandle = {
           feed: !!details.feed,
           abort: function () {
-            try { raw.abort(); } catch (err) { /* ignore */ }
             fail('abort', 'aborted');
+            try { raw.abort(); } catch (err) { /* ignore */ }
           }
-        });
+        };
+        liveRequests.push(liveHandle);
       }
     });
   }
@@ -1446,7 +1455,7 @@
     return url.pathname + ensureRawJson(url.search);
   }
 
-  function pageFetch(url) {
+  function pageFetch(url, timeoutMs) {
     return new Promise(function (resolve, reject) {
       if (typeof fetch !== 'function') {
         var missing = new Error("Couldn't reach Reddit from the page.");
@@ -1465,7 +1474,7 @@
         timeout.type = 'timeout';
         timeout.status = 0;
         reject(timeout);
-      }, REQUEST_TIMEOUT_MS);
+      }, timeoutMs || REQUEST_TIMEOUT_MS);
       var opts = { credentials: 'include', headers: { 'Accept': 'application/json' } };
       if (controller) opts.signal = controller.signal;
       fetch(url, opts).then(function (res) {
@@ -1498,7 +1507,14 @@
   // does not, and Reddit answers 403. Same URL via GM, then old.reddit.com.
   var recapRedditRetryAt = 0;
 
-  async function fetchRedditJson(path, kind, meta) {
+  function assertRunCurrent(isCurrent) {
+    if (!isCurrent || isCurrent()) return;
+    var stopped = new Error('Recap no longer active.');
+    stopped.type = 'abort';
+    throw stopped;
+  }
+
+  async function fetchRedditJson(path, kind, meta, isCurrent) {
     if (kind === 'feed' && Date.now() < recapRedditRetryAt) throw redditHttpError(429, kind, meta);
     var origin = pageOrigin();
     var same = origin + path;
@@ -1510,6 +1526,7 @@
     var seen = {};
     var last = null;
     for (var i = 0; i < attempts.length; i++) {
+      assertRunCurrent(isCurrent);
       var attempt = attempts[i];
       if (seen[attempt.via + attempt.url]) continue;
       seen[attempt.via + attempt.url] = true;
@@ -1518,16 +1535,17 @@
         if (attempt.via === 'page') {
           var pageUrl = new URL(attempt.url);
           if (pageUrl.origin !== origin) continue;
-          res = await pageFetch(attempt.url);
+          res = await pageFetch(attempt.url, isCurrent ? THREAD_READ_TIMEOUT_MS : REQUEST_TIMEOUT_MS);
         } else {
           res = await gmRequest({
             method: 'GET',
             url: attempt.url,
             headers: { 'Accept': 'application/json' },
-            timeout: REQUEST_TIMEOUT_MS,
-            feed: kind !== 'thread'
+            timeout: isCurrent ? THREAD_READ_TIMEOUT_MS : REQUEST_TIMEOUT_MS,
+            feed: !isCurrent && kind !== 'thread'
           });
         }
+        assertRunCurrent(isCurrent);
         if (res.status === 200 && looksLikeJson(res.responseText)) return parseJsonBody(res, kind, meta);
         if (res.status === 429 && kind === 'feed') {
           recapRedditRetryAt = Date.now() + 60000;
@@ -1541,6 +1559,7 @@
         last = redditHttpError(res.status || 403, kind, meta);
         if (!blockedRedditResponse(res)) break;
       } catch (err) {
+        if (err && err.type === 'abort') throw err;
         last = err && err.type ? err : redditHttpError(0, kind, meta);
         if (last.status === 404) break;
       }
@@ -1548,21 +1567,21 @@
     throw last || redditHttpError(0, kind, meta);
   }
 
-  async function fetchThread(href, feed) {
+  async function fetchThread(href, feed, isCurrent) {
     var urls = threadJsonUrls(href);
     if (!urls.length) throw redditHttpError(0, feed ? 'feed' : 'thread');
-    var json = await fetchRedditJson(pathFromRedditUrl(urls[0]), feed ? 'feed' : 'thread');
+    var json = await fetchRedditJson(pathFromRedditUrl(urls[0]), feed ? 'feed' : 'thread', null, isCurrent);
     return parseThread(json);
   }
 
   // A crosspost with no discussion of its own still points at the original
   // thread. Summarize that thread, and say which subreddit it came from.
-  async function useOriginalThread(thread, feed) {
+  async function useOriginalThread(thread, feed, isCurrent) {
     if (!thread || !thread.crosspost) return thread;
     var urls = crosspostJsonUrls(thread.crosspost);
     if (!urls.length) return thread;
     try {
-      var parent = parseThread(await fetchRedditJson(pathFromRedditUrl(urls[0]), 'thread'));
+      var parent = parseThread(await fetchRedditJson(pathFromRedditUrl(urls[0]), 'thread', null, isCurrent));
       var sub = parent.subreddit || thread.crosspost.subreddit || '';
       thread.commentsText = parent.commentsText;
       thread.commentCount = parent.commentCount;
@@ -1577,10 +1596,11 @@
     return thread;
   }
 
-  async function generateWithModel(thread, key, model, systemText, feed, userOverride) {
+  async function generateWithModel(thread, key, model, systemText, feed, userOverride, isCurrent) {
     var useThinking = true;
     var useSystem = true;
     for (var attempt = 0; attempt < 2; attempt++) {
+      assertRunCurrent(isCurrent);
       var res = await gmRequest({
         method: 'POST',
         url: 'https://generativelanguage.googleapis.com/v1beta/models/' +
@@ -1590,10 +1610,11 @@
           'x-goog-api-key': key
         },
         data: JSON.stringify(geminiRequestBody(thread, model, useSystem, useThinking, systemText, userOverride)),
-          timeout: REQUEST_TIMEOUT_MS,
+          timeout: isCurrent ? THREAD_MODEL_TIMEOUT_MS : REQUEST_TIMEOUT_MS,
           feed: !!feed,
           gemini: true
       });
+      assertRunCurrent(isCurrent);
       if (res.status === 200) {
         var data;
         try { data = JSON.parse(res.responseText || '{}'); }
@@ -1700,15 +1721,16 @@
 
   // Retry a busy model once. A timeout or a second failure is final for this
   // model so the caller can switch to flash-lite without waiting on a hung socket.
-  async function generateOnceOrRetryOverload(thread, key, model, systemText, feed, onStatus, userOverride) {
+  async function generateOnceOrRetryOverload(thread, key, model, systemText, feed, onStatus, userOverride, isCurrent) {
     try {
-      return await generateWithModel(thread, key, model, systemText, feed, userOverride);
+      return await generateWithModel(thread, key, model, systemText, feed, userOverride, isCurrent);
     } catch (err) {
-      if (!isOverloadError(err)) throw err;
+      assertRunCurrent(isCurrent);
+      if (!isOverloadError(err) || (isCurrent && (err.type === 'timeout' || err.type === 'network'))) throw err;
       if (onStatus) onStatus(model + ' is busy. Retrying…');
       await delay(OVERLOAD_RETRY_MS);
       try {
-        return await generateWithModel(thread, key, model, systemText, feed, userOverride);
+        return await generateWithModel(thread, key, model, systemText, feed, userOverride, isCurrent);
       } catch (again) {
         if (again && isOverloadError(again)) again.overloaded = true;
         throw again || err;
@@ -1718,7 +1740,7 @@
 
   // Returns { text, model, fallbackFrom, fallbackReason }. fallbackFrom is set
   // when a different model wrote the summary. The saved model is not changed.
-  async function callGemini(thread, key, requested, onStatus, allowSessionFallback, systemText, feed, userOverride) {
+  async function callGemini(thread, key, requested, onStatus, allowSessionFallback, systemText, feed, userOverride, isCurrent) {
     var model = requested;
     var skipped = '';
     var reason = '';
@@ -1731,14 +1753,15 @@
       if (onStatus) onStatus(requested + ' is cooling down. Using ' + FALLBACK_MODEL + '…');
     }
     try {
-      var text = await generateOnceOrRetryOverload(thread, key, model, systemText, feed, onStatus, userOverride);
+      var text = await generateOnceOrRetryOverload(thread, key, model, systemText, feed, onStatus, userOverride, isCurrent);
       return { text: text, model: model, fallbackFrom: skipped, fallbackReason: reason };
     } catch (err) {
+      assertRunCurrent(isCurrent);
       if (model === FALLBACK_MODEL || !(isOverloadError(err) || (err && err.autoRetry))) throw err;
       var why = err && err.autoRetry ? err.fallbackReason || 'quota' : 'overload';
       markModelCooldown(model, why, err && err.retryMs);
       if (onStatus) onStatus(model + ' could not finish this recap. Using ' + FALLBACK_MODEL + '…');
-      var retry = await generateOnceOrRetryOverload(thread, key, FALLBACK_MODEL, systemText, feed, onStatus, userOverride);
+      var retry = await generateOnceOrRetryOverload(thread, key, FALLBACK_MODEL, systemText, feed, onStatus, userOverride, isCurrent);
       return { text: retry, model: FALLBACK_MODEL, fallbackFrom: model, fallbackReason: why === 'daily' ? 'quota' : why };
     }
   }
@@ -2103,7 +2126,7 @@
     panel.dataset.state = 'ready';
   }
 
-  function renderProblem(panel, err) {
+  function renderProblem(panel, err, keepSummary) {
     var type = err && err.type ? err.type : 'network';
     var message = err && err.message ? err.message : 'Something went wrong while summarizing this thread.';
     if (type === 'abort') return;
@@ -2133,6 +2156,7 @@
       error: message,
       actionLabel: actionLabel,
       onAction: onAction,
+      keepSummary: !!keepSummary,
       forceOpen: true
     });
     panel.dataset.state = 'error';
@@ -2200,67 +2224,75 @@
   async function runSummary(postId, opts) {
     opts = opts || {};
     var panel = getPanel();
-    if (!opts.force && panel.dataset.postId === postId && panel.dataset.state) return;
+    if (!opts.force && panel.dataset.postId === postId &&
+        (panel.dataset.state === 'ready' || panel.dataset.state === 'error' ||
+          (panel.dataset.state === 'loading' && activeThreadRun && activeThreadRun === runToken))) return;
     var my = ++runToken;
     abortLive();
-    panel.dataset.postId = postId;
-    panel.dataset.state = 'loading';
-    setCollapsed(panel, !opts.force && collapsedPref());
-    applyTheme(panel);
-
-    var model = getModel();
+    activeThreadRun = my;
+    var alive = true;
+    var summaryTimer = null;
     var hadPreview = false;
-    if (!opts.force) {
-      var cached = readCache(postId, model);
-      if (cached && my === runToken) {
-        renderReady(panel, cached, true);
-        return;
-      }
-    }
-    var preview = readFeedCache(postId);
-    if (preview && preview.markdown && !preview.skip && my === runToken) {
-      hadPreview = true;
-      renderReady(panel, {
-        markdown: preview.markdown,
-        commentCount: preview.commentCount,
-        model: preview.model,
-        cachedAt: preview.cachedAt,
-        fallbackFrom: ''
-      }, true);
+    try {
       panel.dataset.postId = postId;
       panel.dataset.state = 'loading';
-    }
+      setCollapsed(panel, !opts.force && collapsedPref());
+      applyTheme(panel);
 
-    var key = getKey();
-    if (!key) key = maybeAskForKey();
-    if (!key) {
-      if (my !== runToken) return;
-      renderProblem(panel, {
-        type: 'missing-key',
-        message: 'A Gemini API key is needed. Get a free key at aistudio.google.com/apikey, then tap Set API key.'
-      });
-      return;
-    }
+      var model = getModel();
+      if (!opts.force) {
+        var cached = readCache(postId, model);
+        if (cached && my === runToken) {
+          activeThreadRun = 0;
+          renderReady(panel, cached, true);
+          return;
+        }
+      }
+      var preview = readFeedCache(postId);
+      if (preview && preview.markdown && !preview.skip && my === runToken) {
+        hadPreview = true;
+        renderReady(panel, {
+          markdown: preview.markdown,
+          commentCount: preview.commentCount,
+          model: preview.model,
+          cachedAt: preview.cachedAt,
+          fallbackFrom: ''
+        }, true);
+        panel.dataset.postId = postId;
+        panel.dataset.state = 'loading';
+      }
 
-    renderLoading(panel, 'Reading the thread…', undefined, hadPreview);
-    var alive = true;
-    var summaryTimer = setTimeout(function () {
-      if (!alive || my !== runToken) return;
-      alive = false;
-      abortLive(); // Don't cancel independent feed recaps/digests.
-      if (panel.dataset.postId !== postId || panel.dataset.state === 'ready') return;
-      renderProblem(panel, {
-        type: 'timeout',
-        message: 'The summary took too long. Try again.'
-      });
-    }, SUMMARY_TIMEOUT_MS);
-    function stillRunning() {
-      return alive && my === runToken && panel.dataset.state !== 'error' && panel.dataset.postId === postId;
-    }
-    try {
-      var thread = await fetchThread(location.href);
+      var key = getKey();
+      if (!key) key = maybeAskForKey();
+      if (!key) {
+        if (my !== runToken) return;
+        activeThreadRun = 0;
+        renderProblem(panel, {
+          type: 'missing-key',
+          message: 'A Gemini API key is needed. Get a free key at aistudio.google.com/apikey, then tap Set API key.'
+        });
+        return;
+      }
+
+      renderLoading(panel, 'Reading the thread…', undefined, hadPreview);
+      summaryTimer = setTimeout(function () {
+        if (!alive || my !== runToken) return;
+        alive = false;
+        if (activeThreadRun === my) activeThreadRun = 0;
+        abortLive(); // Don't cancel independent feed recaps/digests.
+        if (panel.dataset.postId !== postId || panel.dataset.state === 'ready') return;
+        renderProblem(panel, {
+          type: 'timeout',
+          message: 'This recap timed out. Tap Try again for another attempt.'
+        }, hadPreview);
+      }, THREAD_DEADLINE_MS);
+      function stillRunning() {
+        return alive && my === runToken && panel.dataset.state !== 'error' && panel.dataset.postId === postId &&
+          threadIdFromUrl(location.href) === postId;
+      }
+      var thread = await fetchThread(location.href, false, stillRunning);
       if (!stillRunning()) return;
-      thread = await useOriginalThread(thread, false);
+      thread = await useOriginalThread(thread, false, stillRunning);
       if (!stillRunning()) return;
       if (discussionIsThin(thread)) {
         var emptyRec = {
@@ -2282,7 +2314,7 @@
         if (!stillRunning()) return;
         renderLoading(panel, message, thread.commentCount, true);
         if (thread.sourceNote) setNote(panel, 'Not a mod comment · ' + thread.sourceNote);
-      }, !opts.force);
+      }, !opts.force, undefined, false, undefined, stillRunning);
       if (!stillRunning()) return;
       var raw = generated.text;
       var markdown = prepareSummary(raw, thread);
@@ -2320,12 +2352,13 @@
         renderProblem(panel, {
           type: 'timeout',
           message: 'The summary took too long. Try again.'
-        });
+        }, hadPreview);
         return;
       }
-      renderProblem(panel, err);
+      renderProblem(panel, err, hadPreview);
     } finally {
       alive = false;
+      if (activeThreadRun === my) activeThreadRun = 0;
       clearTimeout(summaryTimer);
     }
   }
@@ -4722,6 +4755,9 @@
       FEED_GEMINI_GAP_MS: FEED_GEMINI_GAP_MS,
       FEED_DWELL_MS: FEED_DWELL_MS,
       SUMMARY_TIMEOUT_MS: SUMMARY_TIMEOUT_MS,
+      THREAD_DEADLINE_MS: THREAD_DEADLINE_MS,
+      THREAD_MODEL_TIMEOUT_MS: THREAD_MODEL_TIMEOUT_MS,
+      THREAD_READ_TIMEOUT_MS: THREAD_READ_TIMEOUT_MS,
       OVERLOAD_RETRY_MS: OVERLOAD_RETRY_MS,
       REQUEST_TIMEOUT_MS: REQUEST_TIMEOUT_MS,
       gmRequest: gmRequest,
