@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Reddit Thread Summary
 // @namespace    https://github.com/mongkokman91/reddit-thread-summary
-// @version      1.1.42
+// @version      1.1.43
 // @description  AI TL;DR at the top of a Reddit thread, plus a short AI recap under posts in feeds.
 // @author       mongkokman91
 // @license      MIT
@@ -66,7 +66,7 @@
   ];
   var SMALL_THREAD_COMMENTS = 15;
   var NAME_GUARD_REV = 1;
-  var SOURCE_RECAP_REV = 1;
+  var SOURCE_RECAP_REV = 2;
   var CACHE_TTL_MS = 6 * 60 * 60 * 1000;
   var CACHE_MAX = 40;
   var KEY_API = 'rts.apiKey';
@@ -1621,21 +1621,10 @@
     if (!children.length) return null;
     var title = attr(post, 'post-title') || ((doc.querySelector('h1') || {}).innerText || '');
     return { postId: id, title: title, author: attr(post, 'author'),
-      authors: children.map(function (row) { return row.author; }), commentCount: children.length, sourceComments: children };
-  }
-
-  function renderedCommentRecap(doc, href) {
-    var thread = renderedThread(doc, href);
-    if (!thread) return null;
-    var comments = sourceRecapCandidates(thread).filter(function (row) { return !row.truncated; }).slice(0, 3);
-    if (!comments.length) return null;
-    return {
-      markdown: 'From the comments visible on this page, not the full discussion.\n\n' + sourceRecapMarkdown(comments, true),
-      sourceSelected: true,
-      commentCount: thread.commentCount,
-      cachedAt: Date.now(),
-      model: ''
-    };
+      authors: children.map(function (row) { return row.author; }), commentCount: children.length,
+      commentsText: children.map(function (row) { return '(0) u/' + row.author + ': ' + row.body; }).join('\n'),
+      subreddit: attr(post, 'subreddit-prefixed-name').replace(/^r\//i, ''), score: 0, postType: 'discussion',
+      sourceNote: 'based only on the comments visible on this page' };
   }
 
   async function fetchThread(href, feed, isCurrent) {
@@ -1901,9 +1890,9 @@
     window.alert(picked.length ? 'Local connection OK. Exact synthetic source: '+picked.join(' | ') :
       'Did not get a local response. Check that the phone recap service is running.');
   }
-  async function callGemini(thread, key, requested, onStatus, allowSessionFallback, systemText, feed, userOverride, isCurrent) {
+  async function callGemini(thread, key, requested, onStatus, allowSessionFallback, systemText, feed, userOverride, isCurrent, noPhoneQuotes) {
     const tryPhone = async (err,failedModel) => {
-      if (userOverride || requested === FALLBACK_MODEL ||
+      if (noPhoneQuotes || userOverride || requested === FALLBACK_MODEL ||
           !(isOverloadError(err) || err?.autoRetry || isRateLimitError(err))) throw err;
       assertRunCurrent(isCurrent);
       const k = phoneRecapKey();
@@ -2736,16 +2725,15 @@
       } catch (readError) {
         if (!stillRunning()) return;
         if (!readError || readError.type !== 'reddit') throw readError;
-        var visible = renderedCommentRecap(document, location.href);
-        if (!visible) {
-          readError.message = 'Reddit did not provide comments for this recap. If comments appear below, tap Try again.';
+        thread = renderedThread(document, location.href);
+        if (!thread || discussionIsThin(thread)) {
+          readError.message = 'Not enough readable comments for a recap.';
           throw readError;
         }
-        renderReady(panel, visible, false);
-        return;
+        thread.renderedOnly = true;
       }
       if (!stillRunning()) return;
-      thread = await useOriginalThread(thread, false, stillRunning);
+      if (!thread.renderedOnly) thread = await useOriginalThread(thread, false, stillRunning);
       if (!stillRunning()) return;
       if (discussionIsThin(thread)) {
         var emptyRec = {
@@ -2765,18 +2753,24 @@
       if (thread.sourceNote && !(hadPreview && panel.dataset.rtsRecapModel)) {
         setNote(panel, 'Not a mod comment · ' + thread.sourceNote);
       }
-      var generated = await generateSourceRecap(thread, key, model, function (message) {
+      var generated = await callGemini(thread, key, model, function (message) {
         if (!stillRunning()) return;
         renderLoading(panel, message, thread.commentCount, true);
         if (thread.sourceNote && !(hadPreview && panel.dataset.rtsRecapModel)) {
           setNote(panel, 'Not a mod comment · ' + thread.sourceNote);
         }
-      }, false, stillRunning);
+      }, !opts.force, undefined, false, undefined, stillRunning, true);
       if (!stillRunning()) return;
-      var markdown = generated.markdown;
+      var raw = generated.text;
+      var markdown = prepareSummary(raw, thread);
+      if (!markdown && raw.trim()) markdown = 'The loaded comments did not support a reliable recap.';
+      if (!markdown) {
+        var empty = new Error('Gemini returned an empty summary.');
+        empty.type = 'empty';
+        throw empty;
+      }
       var rec = {
-        markdown: markdown,
-        sourceSelected: true,
+        markdown: thread.renderedOnly ? 'Based only on the comments visible on this page.\n\n' + markdown : markdown,
         commentCount: thread.commentCount,
         cachedAt: Date.now(),
         model: generated.model,
@@ -2784,12 +2778,11 @@
         fallbackReason: generated.fallbackReason || '',
         sourceNote: thread.sourceNote || ''
       };
-      if (!generated.transient) writeCache(postId, model, rec);
-      var compact = compactSourceRecap(markdown);
-      if (compact && !generated.transient) {
+      if (!thread.renderedOnly) writeCache(postId, model, rec);
+      var compact = compactForFeed(markdown);
+      if (compact && !thread.renderedOnly) {
         writeFeedCache(postId, {
           markdown: compact,
-          sourceSelected: true,
           commentCount: thread.commentCount,
           cachedAt: rec.cachedAt,
           model: generated.model,
@@ -3221,7 +3214,7 @@
     box.className = 'rts-feed';
     box.id = 'rts-feed-' + postId;
     box.dataset.postId = postId;
-    box.dataset.rtsVersion = '1.1.42';
+    box.dataset.rtsVersion = '1.1.43';
     box.setAttribute('data-collapsed', 'false');
     var toggle = document.createElement('button');
     toggle.type = 'button';
@@ -3470,13 +3463,13 @@
       var feedModel = getFeedModel();
       await waitGeminiSlot(feedModel);
       if (!feedEnabled()) return;
-      var generated = await generateSourceRecap(thread, key, feedModel, function () {}, true);
+      var generated = await callGemini(thread, key, feedModel, function () {}, false, FEED_PROMPT, true, undefined, undefined, true);
       geminiBackoffMs = 0;
-      var markdown = generated.markdown;
+      var markdown = prepareFeedSummary(generated.text, thread.authors, thread);
+      if (!markdown) markdown = 'The loaded comments did not support a reliable recap.';
       if (thread.sourceNote) markdown = thread.sourceNote.charAt(0).toUpperCase() + thread.sourceNote.slice(1) + '.\n\n' + markdown;
       var rec = {
         markdown: markdown,
-        sourceSelected: true,
         commentCount: thread.commentCount,
         cachedAt: Date.now(),
         model: generated.model,
@@ -3484,7 +3477,7 @@
         fallbackFrom: generated.fallbackFrom || '',
         fallbackReason: generated.fallbackReason || ''
       };
-      if (!generated.transient) writeFeedCache(item.postId, rec);
+      writeFeedCache(item.postId, rec);
       var doneBox = ensureItemBox(item);
       if (doneBox) fillFeedBox(doneBox, rec);
       delete feedQueued[item.postId];
@@ -5190,7 +5183,7 @@
       threadIdFromUrl: threadIdFromUrl,
       threadJsonUrls: threadJsonUrls,
       parseThread: parseThread,
-      renderedCommentRecap: renderedCommentRecap,
+      renderedThread: renderedThread,
       feedReadShouldStayQuiet: feedReadShouldStayQuiet,
       buildPrompt: buildPrompt,
       prepareSummary: prepareSummary,
