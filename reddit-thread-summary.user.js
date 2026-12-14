@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Reddit Thread Summary
 // @namespace    https://github.com/mongkokman91/reddit-thread-summary
-// @version      1.1.40
+// @version      1.1.41
 // @description  AI TL;DR at the top of a Reddit thread, plus a short AI recap under posts in feeds.
 // @author       mongkokman91
 // @license      MIT
@@ -352,17 +352,17 @@
     '.rts-feed button:focus-visible { outline: 2px solid var(--rts-accent); outline-offset: 2px; }',
     // The same slot can contain the initial feed. Hide only JS-confirmed pagination.
     'html.rts-no-infinite .rts-feed-sentinel { display: none !important; }',
-    '.rts-load-more {',
+    ':is(.rts-load-more,.rts-recap-action) {',
     '  display: block; box-sizing: border-box; width: calc(100% - 16px); max-width: 100%;',
     '  margin: 12px 8px 24px; min-height: 44px; padding: 10px 16px;',
     '  border: 1px solid #d7dee7; border-radius: 999px; background: #f7f9fc; color: #1a1a1b;',
     '  font: inherit; font-size: 15px; font-weight: 700; cursor: pointer;',
     '}',
-    '.rts-load-more:disabled { opacity: 0.7; cursor: default; }',
-    'html.theme-dark .rts-load-more, html.dark .rts-load-more, html[theme="dark"] .rts-load-more,',
-    'html[data-theme="dark"] .rts-load-more { background: #1a1d23; color: #e6e8ea; border-color: #343a42; }',
+    ':is(.rts-load-more,.rts-recap-action):disabled { opacity: 0.7; cursor: default; }',
+    'html.theme-dark :is(.rts-load-more,.rts-recap-action), html.dark :is(.rts-load-more,.rts-recap-action), html[theme="dark"] :is(.rts-load-more,.rts-recap-action),',
+    'html[data-theme="dark"] :is(.rts-load-more,.rts-recap-action) { background: #1a1d23; color: #e6e8ea; border-color: #343a42; }',
     '@media (prefers-color-scheme: dark) {',
-    '  .rts-load-more { background: #1a1d23; color: #e6e8ea; border-color: #343a42; }',
+    '  :is(.rts-load-more,.rts-recap-action) { background: #1a1d23; color: #e6e8ea; border-color: #343a42; }',
     '}',
     '#rts-digest {',
     '  --rts-bg: #f7f9fc; --rts-fg: #1a1a1b; --rts-muted: #5c6c74;',
@@ -3221,7 +3221,7 @@
     box.className = 'rts-feed';
     box.id = 'rts-feed-' + postId;
     box.dataset.postId = postId;
-    box.dataset.rtsVersion = '1.1.28';
+    box.dataset.rtsVersion = '1.1.41';
     box.setAttribute('data-collapsed', 'false');
     var toggle = document.createElement('button');
     toggle.type = 'button';
@@ -3305,7 +3305,7 @@
     if (!onRetry) return;
     var button = document.createElement('button');
     button.type = 'button';
-    button.className = 'rts-load-more';
+    button.className = 'rts-recap-action';
     button.textContent = 'Try again';
     button.addEventListener('click', function (event) {
       event.preventDefault();
@@ -3323,7 +3323,7 @@
     url.search = '';
     url.hash = '';
     var link = document.createElement('a');
-    link.className = 'rts-load-more';
+    link.className = 'rts-recap-action';
     link.href = url.href;
     link.textContent = 'Open post to recap comments';
     body.textContent = '';
