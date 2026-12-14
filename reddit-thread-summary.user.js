@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Reddit Thread Summary
 // @namespace    https://github.com/mongkokman91/reddit-thread-summary
-// @version      1.1.41
+// @version      1.1.42
 // @description  AI TL;DR at the top of a Reddit thread, plus a short AI recap under posts in feeds.
 // @author       mongkokman91
 // @license      MIT
@@ -3221,7 +3221,7 @@
     box.className = 'rts-feed';
     box.id = 'rts-feed-' + postId;
     box.dataset.postId = postId;
-    box.dataset.rtsVersion = '1.1.41';
+    box.dataset.rtsVersion = '1.1.42';
     box.setAttribute('data-collapsed', 'false');
     var toggle = document.createElement('button');
     toggle.type = 'button';
@@ -3315,21 +3315,8 @@
     body.appendChild(button);
   }
 
-  function showOpenDiscussion(box, href, postId) {
-    if (!box || threadIdFromUrl(href) !== postId) return false;
-    var body = box.querySelector('.rts-feed-body');
-    if (!body) return false;
-    var url = new URL(href);
-    url.search = '';
-    url.hash = '';
-    var link = document.createElement('a');
-    link.className = 'rts-recap-action';
-    link.href = url.href;
-    link.textContent = 'Open post to recap comments';
-    body.textContent = '';
-    body.appendChild(link);
-    box.dataset.state = 'ready';
-    return true;
+  function feedReadShouldStayQuiet(err) {
+    return !!err && err.type === 'reddit' && [401, 403, 404, 429].indexOf(err.status) !== -1;
   }
 
   function ensureItemBox(item) {
@@ -3453,10 +3440,12 @@
         thread = await fetchThread(item.href, true);
       } catch (err) {
         if (!err || err.type !== 'reddit') throw err;
-        var unavailableBox = ensureItemBox(item);
-        if (unavailableBox && !([401, 403, 404, 429].indexOf(err.status) !== -1 &&
-            showOpenDiscussion(unavailableBox, item.href, item.postId))) {
-          showFeedError(unavailableBox, err.message, retryRecap);
+        if (feedReadShouldStayQuiet(err)) {
+          // A feed comment recap is optional. Don't replace it with an empty/error card.
+          if (item.box && item.box.isConnected) item.box.remove();
+        } else {
+          var unavailableBox = ensureItemBox(item);
+          if (unavailableBox) showFeedError(unavailableBox, err.message, retryRecap);
         }
         delete feedQueued[item.postId];
         return;
@@ -3551,6 +3540,8 @@
       var fromThread = readThreadSummaryForFeed(id);
       if (fromThread) cached = fromThread;
     }
+    if (!(cached && cached.markdown) &&
+        (Date.now() < recapRedditReadBlockedUntil || Date.now() < recapRedditRetryAt)) return;
     // A crosspost often shows 0 comments of its own. Fetch before deciding
     // to hide it, but don't put up a loading box until we know there's a discussion.
     if (quiet && !(cached && cached.markdown)) {
@@ -5200,7 +5191,7 @@
       threadJsonUrls: threadJsonUrls,
       parseThread: parseThread,
       renderedCommentRecap: renderedCommentRecap,
-      showOpenDiscussion: showOpenDiscussion,
+      feedReadShouldStayQuiet: feedReadShouldStayQuiet,
       buildPrompt: buildPrompt,
       prepareSummary: prepareSummary,
       generateSourceRecap: generateSourceRecap,
