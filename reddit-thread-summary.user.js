@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Reddit Thread Summary
 // @namespace    https://github.com/mongkokman91/reddit-thread-summary
-// @version      1.1.46
+// @version      1.1.47
 // @description  AI TL;DR at the top of a Reddit thread, plus a short AI recap under posts in feeds.
 // @author       mongkokman91
 // @license      MIT
@@ -3623,6 +3623,34 @@
     return button;
   }
 
+  // Let a short mobile Home feed request one native continuation.
+  // Further batches still require the existing Load more button.
+  var bootstrappedMobileHomeTabs = new Set();
+  function mobileHomeBootstrapKey(url, src, tab, count, mobile, seen) {
+    if (!mobile || !tab || count < 1 || count >= 10 || seen.has(tab) || !src) return '';
+    if (url.pathname !== '/' && !/^\/(?:home|following)\/?$/i.test(url.pathname)) return '';
+    try {
+      var loader = new URL(src, url.href);
+      if (loader.origin !== url.origin || loader.pathname !== '/svc/shreddit/feeds/interest-home-feed' ||
+          !loader.searchParams.has('cursor') || normalizeHomeTab(loader.searchParams.get('feed')) !== tab) return '';
+    } catch (err) { return ''; }
+    return tab;
+  }
+
+  function maybeBootstrapMobileHome(sentinel, button) {
+    if (!button || !button.isConnected || button.disabled || document.hidden ||
+        typeof matchMedia !== 'function' || !matchMedia('(max-width: 767px) and (pointer: coarse)').matches) return;
+    var root = visibleHomeFeedRoot(document);
+    if (!root || !root.contains(sentinel)) return;
+    var url = new URL(location.href);
+    var tab = homeDigestTab(url, document);
+    var count = root.querySelectorAll(FEED_POST).length;
+    var key = mobileHomeBootstrapKey(url, pausedFeedSources.get(sentinel), tab, count, true, bootstrappedMobileHomeTabs);
+    if (!key) return;
+    bootstrappedMobileHomeTabs.add(key);
+    loadMorePosts(sentinel, button);
+  }
+
   function applyInfiniteScroll() {
     if (typeof document === 'undefined' || !document.documentElement) return;
     var root = document.documentElement;
@@ -3654,7 +3682,8 @@
         }
       }
       live.push(partials[i]);
-      ensureLoadMoreButton(partials[i]);
+      var loadButton = ensureLoadMoreButton(partials[i]);
+      maybeBootstrapMobileHome(partials[i], loadButton);
     }
     var buttons = document.querySelectorAll('.rts-load-more');
     for (var j = 0; j < buttons.length; j++) {
