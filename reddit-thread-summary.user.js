@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Reddit Thread Summary
 // @namespace    https://github.com/mongkokman91/reddit-thread-summary
-// @version      1.1.39
+// @version      1.1.40
 // @description  AI TL;DR at the top of a Reddit thread, plus a short AI recap under posts in feeds.
 // @author       mongkokman91
 // @license      MIT
@@ -1520,6 +1520,7 @@
   // Page fetch sends the logged-in cookies. GM_xmlhttpRequest on Android often
   // does not, and Reddit answers 403. Same URL via GM, then old.reddit.com.
   var recapRedditRetryAt = 0;
+  var recapRedditReadBlockedUntil = 0;
 
   function assertRunCurrent(isCurrent) {
     if (!isCurrent || isCurrent()) return;
@@ -1529,6 +1530,7 @@
   }
 
   async function fetchRedditJson(path, kind, meta, isCurrent) {
+    if (kind === 'feed' && Date.now() < recapRedditReadBlockedUntil) throw redditHttpError(403, kind, meta);
     if (kind === 'feed' && Date.now() < recapRedditRetryAt) throw redditHttpError(429, kind, meta);
     var origin = pageOrigin();
     var same = origin + path;
@@ -1561,6 +1563,13 @@
         }
         assertRunCurrent(isCurrent);
         if (res.status === 200 && looksLikeJson(res.responseText)) return parseJsonBody(res, kind, meta);
+        // If Reddit declines comment data, do not try another route around it.
+        if ((kind === 'feed' || kind === 'thread') &&
+            (res.status === 401 || res.status === 403 || (res.status === 200 && !looksLikeJson(res.responseText)))) {
+          last = redditHttpError(res.status === 200 ? 403 : res.status, kind, meta);
+          if (kind === 'feed') recapRedditReadBlockedUntil = Date.now() + 60000;
+          break;
+        }
         if (res.status === 429 && kind === 'feed') {
           recapRedditRetryAt = Date.now() + 60000;
           last = redditHttpError(429, kind, meta);
@@ -1579,6 +1588,54 @@
       }
     }
     throw last || redditHttpError(0, kind, meta);
+  }
+
+  // Use only comments Reddit has already rendered on this exact open thread.
+  // No alternate request, background navigation, or attempt to pass a verification gate.
+  function renderedThread(doc, href) {
+    var id = threadIdFromUrl(href);
+    if (!id || !doc || !doc.querySelector || threadIdFromUrl(doc.URL) !== id) return null;
+    var post = doc.querySelector('shreddit-post[post-id="t3_' + id + '"], shreddit-post[id="t3_' + id + '"]');
+    var tree = doc.querySelector('shreddit-comment-tree');
+    if (!post || !tree) return null;
+    var attr = function (el, name) { return el.getAttribute(name) || ''; };
+    var children = [];
+    var seen = Object.create(null);
+    Array.prototype.some.call(tree.querySelectorAll('shreddit-comment[thingid][postid]'), function (el) {
+      if (children.length >= LIMITS.maxComments) return true;
+      var cid = attr(el, 'thingid').replace(/^t1_/i, '');
+      var author = attr(el, 'author');
+      if (!/^[a-z0-9]+$/i.test(cid) || seen[cid] || attr(el, 'postid') !== 't3_' + id ||
+          !/^[a-z0-9_-]{1,32}$/i.test(author) || !el.getClientRects().length ||
+          el.closest('[hidden], [aria-hidden="true"]')) return false;
+      var body = Array.prototype.find.call(el.querySelectorAll('[slot="comment"]'), function (node) {
+        return node.closest('shreddit-comment') === el;
+      });
+      if (!body || !body.getClientRects().length || !body.innerText || !body.innerText.trim()) return false;
+      seen[cid] = true;
+      var plain = body.innerText.replace(/\s+/g, ' ').trim();
+      if (!plain || plain === '[deleted]' || plain === '[removed]' || author.toLowerCase() === 'automoderator') return false;
+      children.push({ id: cid, author: author, body: plain.slice(0, LIMITS.commentChars), truncated: plain.length > LIMITS.commentChars });
+      return false;
+    });
+    if (!children.length) return null;
+    var title = attr(post, 'post-title') || ((doc.querySelector('h1') || {}).innerText || '');
+    return { postId: id, title: title, author: attr(post, 'author'),
+      authors: children.map(function (row) { return row.author; }), commentCount: children.length, sourceComments: children };
+  }
+
+  function renderedCommentRecap(doc, href) {
+    var thread = renderedThread(doc, href);
+    if (!thread) return null;
+    var comments = sourceRecapCandidates(thread).filter(function (row) { return !row.truncated; }).slice(0, 3);
+    if (!comments.length) return null;
+    return {
+      markdown: 'From the comments visible on this page, not the full discussion.\n\n' + sourceRecapMarkdown(comments, true),
+      sourceSelected: true,
+      commentCount: thread.commentCount,
+      cachedAt: Date.now(),
+      model: ''
+    };
   }
 
   async function fetchThread(href, feed, isCurrent) {
@@ -2673,7 +2730,20 @@
         return alive && my === runToken && panel.dataset.state !== 'error' && panel.dataset.postId === postId &&
           threadIdFromUrl(location.href) === postId;
       }
-      var thread = await fetchThread(location.href, false, stillRunning);
+      var thread;
+      try {
+        thread = await fetchThread(location.href, false, stillRunning);
+      } catch (readError) {
+        if (!stillRunning()) return;
+        if (!readError || readError.type !== 'reddit') throw readError;
+        var visible = renderedCommentRecap(document, location.href);
+        if (!visible) {
+          readError.message = 'Reddit did not provide comments for this recap. If comments appear below, tap Try again.';
+          throw readError;
+        }
+        renderReady(panel, visible, false);
+        return;
+      }
       if (!stillRunning()) return;
       thread = await useOriginalThread(thread, false, stillRunning);
       if (!stillRunning()) return;
@@ -3245,6 +3315,23 @@
     body.appendChild(button);
   }
 
+  function showOpenDiscussion(box, href, postId) {
+    if (!box || threadIdFromUrl(href) !== postId) return false;
+    var body = box.querySelector('.rts-feed-body');
+    if (!body) return false;
+    var url = new URL(href);
+    url.search = '';
+    url.hash = '';
+    var link = document.createElement('a');
+    link.className = 'rts-load-more';
+    link.href = url.href;
+    link.textContent = 'Open post to recap comments';
+    body.textContent = '';
+    body.appendChild(link);
+    box.dataset.state = 'ready';
+    return true;
+  }
+
   function ensureItemBox(item) {
     if (item.box && item.box.isConnected) return item.box;
     if (!item.card || !item.card.isConnected || typeof document === 'undefined') return item.box || null;
@@ -3367,7 +3454,10 @@
       } catch (err) {
         if (!err || err.type !== 'reddit') throw err;
         var unavailableBox = ensureItemBox(item);
-        if (unavailableBox) showFeedError(unavailableBox, err.message, retryRecap);
+        if (unavailableBox && !([401, 403, 404, 429].indexOf(err.status) !== -1 &&
+            showOpenDiscussion(unavailableBox, item.href, item.postId))) {
+          showFeedError(unavailableBox, err.message, retryRecap);
+        }
         delete feedQueued[item.postId];
         return;
       }
@@ -5109,6 +5199,8 @@
       threadIdFromUrl: threadIdFromUrl,
       threadJsonUrls: threadJsonUrls,
       parseThread: parseThread,
+      renderedCommentRecap: renderedCommentRecap,
+      showOpenDiscussion: showOpenDiscussion,
       buildPrompt: buildPrompt,
       prepareSummary: prepareSummary,
       generateSourceRecap: generateSourceRecap,
