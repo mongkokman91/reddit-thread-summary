@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Reddit Thread Summary
 // @namespace    https://github.com/mongkokman91/reddit-thread-summary
-// @version      1.1.49
+// @version      1.1.50
 // @description  AI TL;DR at the top of a Reddit thread, plus a short AI recap under posts in feeds.
 // @author       mongkokman91
 // @license      MIT
@@ -4035,10 +4035,10 @@
         : '';
       var where = post.subreddit ? 'r/' + post.subreddit + ': ' : '';
       lines.push('[T' + (index + 1) + '] ' + where + post.title);
-      if (url) lines.push('url: ' + url);
+      if (url && info.kind !== 'subreddit') lines.push('url: ' + url);
       if (info.kind !== 'search') lines.push('score ' + post.score + ', ' + post.comments + ' comments' + (post.flair ? ', flair ' + post.flair : ''));
-      if (post.selftext) lines.push('body: ' + post.selftext);
-      if (post.commentsText) lines.push('sampled replies: ' + post.commentsText);
+      if (post.selftext) lines.push('body: ' + (info.kind === 'subreddit' ? oneLine(post.selftext, 225) : post.selftext));
+      if (post.commentsText) lines.push('sampled replies: ' + (info.kind === 'subreddit' ? oneLine(post.commentsText, 445) : post.commentsText));
       if (!hasDigestEvidence(post)) lines.push('TITLE ONLY: do not infer an outcome from this entry.');
       lines.push('');
     });
@@ -4178,12 +4178,14 @@
       if (!title && !permalink) continue;
       seen[id] = true;
       var body = root && el.querySelector('[slot="text-body"], [data-testid="post-content"], .usertext-body .md, shreddit-post-text-body');
+      var listedComments = commentCountFromCard(el);
       posts.push({
         id: id,
         title: oneLine(title, 160) || '(untitled)',
         selftext: body ? oneLine(body.textContent || '', 220) : '',
         score: scoreFromCard(el),
-        comments: commentCountFromCard(el) || 0,
+        comments: listedComments || 0,
+        commentCountKnown: listedComments != null,
         flair: flairFromCard(el),
         subreddit: subredditFromCard(el),
         permalink: permalinkPath(permalink)
@@ -4334,18 +4336,22 @@
     }).slice(0, DIGEST_COMMENT_POSTS);
   }
 
-  async function enrichDigestPosts(posts, stillCurrent) {
+  async function enrichDigestPosts(posts, stillCurrent, subreddit) {
     var limited = false;
-    await mapPool(digestSample(posts), 2, async function (post) {
-      if (limited || !stillCurrent()) return;
+    var deadline = Date.now() + 55000;
+    var candidates = subreddit ? posts.filter(function (post) {
+      return post.permalink && (post.comments > 0 || post.commentCountKnown === false);
+    }) : digestSample(posts);
+    await mapPool(candidates, 2, async function (post) {
+      if (limited || !stillCurrent() || (subreddit && Date.now() >= deadline)) return;
       try {
         var url = new URL(post.permalink, pageOrigin());
         var urls = HOSTS[url.hostname] ? threadJsonUrls(url.href) : [];
-        if (!urls.length) return;
+        if (!urls.length || (subreddit && (url.origin !== pageOrigin() || threadIdFromUrl(url.href) !== post.id))) return;
         // Same-origin only. If denied, keep the listing snippets; do not
         // try another hostname or make additional sampling requests.
         var samplePath = pathFromRedditUrl(urls[0]).replace('limit=100&depth=6', 'limit=24&depth=3');
-        var res = await pageFetch(pageOrigin() + samplePath);
+        var res = await pageFetch(pageOrigin() + samplePath, subreddit ? Math.max(1, Math.min(6000, deadline - Date.now())) : undefined);
         if (res.status === 401 || res.status === 403 || res.status === 429) limited = true;
         if (res.status !== 200 || !looksLikeJson(res.responseText) || !stillCurrent()) return;
         var json = parseJsonBody(res, 'digest', {});
@@ -4356,11 +4362,15 @@
           return;
         }
         var thread = parseThread(json);
+        if (subreddit && typeof data.data.num_comments === 'number') {
+          post.comments = data.data.num_comments;
+          post.commentCountKnown = true;
+        }
         if (data.data.selftext) post.selftext = oneLine(data.data.selftext, 1050);
         post.commentsText = String(thread.commentsText || '').split('\n').filter(function (line) {
           return !!line.trim();
-        }).slice(0, 5).map(function (line) {
-          return oneLine(line.replace(/^\s*\([^)]*\) u\/[^:]+:\s*/, ''), 400);
+        }).slice(0, subreddit ? 3 : 5).map(function (line) {
+          return oneLine(line.replace(/^\s*\([^)]*\) u\/[^:]+:\s*/, ''), subreddit ? 145 : 400);
         }).join(' | ');
       } catch (err) { /* a missing sample should not block the digest */ }
     });
@@ -4727,7 +4737,11 @@
       var bits = [];
       if (rec.model) bits.push(rec.model);
       if (rec.fallbackFrom) bits.push(rec.fallbackReason === 'overload' ? rec.fallbackFrom + ' was busy' : rec.fallbackFrom + ' hit its daily limit');
-      if (rec.evidenceCount) bits.push(rec.evidenceCount + '/' + rec.listingCount + ' post bodies or replies', (rec.replyCount || 0) + ' with sampled replies');
+      if (rec.evidenceCount) {
+        bits.push(rec.evidenceCount + '/' + rec.listingCount + ' post bodies or replies');
+        bits.push(typeof rec.replyEligible === 'number' ? (rec.replyCount || 0) + '/' + rec.replyEligible + ' posts with replies sampled' : (rec.replyCount || 0) + ' with sampled replies');
+        if (rec.replyUnknown) bits.push(rec.replyUnknown + ' unknown reply counts');
+      }
       if (rec.cachedAt) bits.push(ageLabel(rec.cachedAt));
       note.textContent = bits.filter(Boolean).join(' · ');
     }
@@ -4783,7 +4797,7 @@
     // start another digest; use the refresh control to sample again.
     var renderedPosts = info.kind === 'subreddit' ? info.renderedPosts : null;
     var sample = home ? homePosts : renderedPosts;
-    var storageKey = sample ? keyName + (home ? '.' : '.visible.') + sample.map(function (post) { return post.id; }).join(',') : keyName;
+    var storageKey = sample ? keyName + (home ? '.' : '.visible.replies2.') + sample.map(function (post) { return post.id; }).join(',') : keyName;
     if (!force) {
       var cached = readDigestCache(storageKey);
       if (cached && my === digestToken) {
@@ -4830,7 +4844,7 @@
         return;
       }
       showDigestStatus(box, 'Reading a sample of posts and replies…');
-      await enrichDigestPosts(posts, function () { return alive && my === digestToken; });
+      await enrichDigestPosts(posts, function () { return alive && my === digestToken; }, info.kind === 'subreddit');
       if (!alive || my !== digestToken) return;
       posts = posts.filter(function (post) { return !post.pinned; });
       if (!posts.length) {
@@ -4874,6 +4888,8 @@
         homeTab: info.homeTab || '',
         evidenceCount: evidenceCount,
         replyCount: posts.filter(function (post) { return !!post.commentsText; }).length,
+        replyEligible: info.kind === 'subreddit' ? posts.filter(function (post) { return post.comments > 0 || !!post.commentsText; }).length : undefined,
+        replyUnknown: info.kind === 'subreddit' ? posts.filter(function (post) { return post.commentCountKnown === false && !post.commentsText; }).length : 0,
         listingCount: posts.length,
         feedName: info.feedName || ''
       };
