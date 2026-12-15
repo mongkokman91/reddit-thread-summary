@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Reddit Thread Summary
 // @namespace    https://github.com/mongkokman91/reddit-thread-summary
-// @version      1.1.47
+// @version      1.1.48
 // @description  AI TL;DR at the top of a Reddit thread, plus a short AI recap under posts in feeds.
 // @author       mongkokman91
 // @license      MIT
@@ -3651,6 +3651,41 @@
     loadMorePosts(sentinel, button);
   }
 
+  // Allow one native continuation when a mobile subreddit opens with a short batch.
+  var bootstrappedMobileCommunities = new Set();
+  function mobileCommunityBootstrapKey(url, src, count, mobile, seen) {
+    if (!mobile || count < 1 || count >= 10 || !src) return '';
+    var route = url.pathname.match(/^\/r\/([a-z0-9_]+)(?:\/(hot|new|top|rising|controversial|best))?\/?$/i);
+    if (!route || AGGREGATE_SUBS[route[1].toLowerCase()]) return '';
+    try {
+      var loader = new URL(src, url.href);
+      var next = loader.pathname.match(/^\/svc\/shreddit\/community-more-posts\/(hot|new|top|rising|controversial|best)\/?$/i);
+      var sub = route[1].toLowerCase();
+      if (loader.origin !== url.origin || !next ||
+          (loader.searchParams.get('name') || '').toLowerCase() !== sub || !loader.searchParams.get('after')) return '';
+      var sort = next[1].toLowerCase();
+      if (route[2] && route[2].toLowerCase() !== sort) return '';
+      var key = sub + ':' + (route[2] || 'default').toLowerCase() + ':' + (url.searchParams.get('t') || '').toLowerCase();
+      return seen.has(key) ? '' : key;
+    } catch (err) { return ''; }
+  }
+
+  function maybeBootstrapMobileCommunity(sentinel, button, pinnedIds) {
+    if (!button || !button.isConnected || button.disabled || document.hidden ||
+        typeof matchMedia !== 'function' || !matchMedia('(max-width: 767px) and (pointer: coarse)').matches) return;
+    var url = new URL(location.href);
+    if (!/^\/r\/[a-z0-9_]+(?:\/(?:hot|new|top|rising|controversial|best))?\/?$/i.test(url.pathname)) return;
+    var root = sentinel.closest('#main-content, main, [role="main"]') || sentinel.closest('shreddit-feed');
+    if (!root) return;
+    var count = Array.prototype.filter.call(root.querySelectorAll(FEED_POST), function (post) {
+      return !post.closest(NON_FEED) && !isPromotedCard(post) && !isPinnedCard(post, pinnedIds);
+    }).length;
+    var key = mobileCommunityBootstrapKey(url, pausedFeedSources.get(sentinel), count, true, bootstrappedMobileCommunities);
+    if (!key) return;
+    bootstrappedMobileCommunities.add(key);
+    loadMorePosts(sentinel, button);
+  }
+
   function applyInfiniteScroll() {
     if (typeof document === 'undefined' || !document.documentElement) return;
     var root = document.documentElement;
@@ -3684,6 +3719,7 @@
       live.push(partials[i]);
       var loadButton = ensureLoadMoreButton(partials[i]);
       maybeBootstrapMobileHome(partials[i], loadButton);
+      maybeBootstrapMobileCommunity(partials[i], loadButton, pinnedIds);
     }
     var buttons = document.querySelectorAll('.rts-load-more');
     for (var j = 0; j < buttons.length; j++) {
