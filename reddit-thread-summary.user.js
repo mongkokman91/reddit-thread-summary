@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Reddit Thread Summary
 // @namespace    https://github.com/mongkokman91/reddit-thread-summary
-// @version      1.1.50
+// @version      1.1.51
 // @description  AI TL;DR at the top of a Reddit thread, plus a short AI recap under posts in feeds.
 // @author       mongkokman91
 // @license      MIT
@@ -3474,23 +3474,23 @@
   var pausedFeedSources = new WeakMap();
   var originalFeedLoading = new WeakMap();
   var activeFeedLoads = new WeakSet();
-  var subredditDigestBatches = new Map();
+  var feedDigestBatches = new Map();
 
-  function subredditDigestBatchKey(href, doc) {
+  function feedDigestBatchKey(href, doc) {
     var info = subredditFeed(href, doc);
-    return info && info.kind === 'subreddit' ? digestCacheKey(info) : '';
+    return info && (info.kind === 'subreddit' || info.kind === 'home') ? digestCacheKey(info) : '';
   }
 
-  function startSubredditDigestBatch(href, doc) {
-    var key = subredditDigestBatchKey(href, doc);
+  function startFeedDigestBatch(href, doc) {
+    var key = feedDigestBatchKey(href, doc);
     if (!key) return null;
-    var batch = subredditDigestBatches.get(key) || { pending: 0, revision: 0 };
-    subredditDigestBatches.set(key, batch);
+    var batch = feedDigestBatches.get(key) || { pending: 0, revision: 0 };
+    feedDigestBatches.set(key, batch);
     batch.pending++;
     return batch;
   }
 
-  function finishSubredditDigestBatch(batch, grew) {
+  function finishFeedDigestBatch(batch, grew) {
     if (!batch) return;
     batch.pending--;
     if (grew) batch.revision++;
@@ -3591,7 +3591,7 @@
     }
     if (activeFeedLoads.has(sentinel)) return;
     activeFeedLoads.add(sentinel);
-    var digestBatch = startSubredditDigestBatch(location.href, document);
+    var digestBatch = startFeedDigestBatch(location.href, document);
     button.disabled = true;
     button.textContent = 'Loading…';
     var before = countFeedPosts();
@@ -3602,7 +3602,7 @@
       else sentinel.setAttribute('loading', 'eager');
     } catch (err) {
       activeFeedLoads.delete(sentinel);
-      finishSubredditDigestBatch(digestBatch, false);
+      finishFeedDigestBatch(digestBatch, false);
       applyInfiniteScroll();
       button.disabled = false;
       button.textContent = 'Load more posts';
@@ -3616,7 +3616,7 @@
       if (!grew && !gone && tries < 40) return;
       clearInterval(timer);
       activeFeedLoads.delete(sentinel);
-      finishSubredditDigestBatch(digestBatch, grew);
+      finishFeedDigestBatch(digestBatch, grew);
       applyInfiniteScroll();
       if (!button.isConnected) return;
       var stillThere = document.querySelector('faceplate-partial[slot="load-after"], .rts-feed-sentinel');
@@ -3832,6 +3832,14 @@
   var searchDigestBox = null;
   var homeDigestBox = null;
   var lastHomeDigestSample = null;
+  var homeWarmup = null;
+  var homeWarmupTimer = 0;
+
+  function homeSampleIsStable(state, key, ids, now) {
+    if (!state || state.key !== key) state = { key: key, start: now, changed: now, ids: '' };
+    if (state.ids !== ids) { state.ids = ids; state.changed = now; }
+    return { state: state, ready: !!ids && (now - state.changed >= 1100 || now - state.start >= 4200) };
+  }
 
   function homeDigestEnabled() {
     var value = gmGet(KEY_HOME_DIGEST_ON, true);
@@ -3950,7 +3958,7 @@
   }
 
   function digestCacheKey(info) {
-    if (info.kind === 'home') return 'rts.digest.home.v8.' + info.host + '.' + (info.homeTab || 'default') + '.' + info.sort + '.' + (info.t || '-');
+    if (info.kind === 'home') return 'rts.digest.home.v9.' + info.host + '.' + (info.homeTab || 'default') + '.' + info.sort + '.' + (info.t || '-');
     if (info.kind === 'search') return 'rts.digest.search.v11.' + encodeURIComponent(JSON.stringify([info.sub.toLowerCase(), info.query, info.sort, info.t, info.scope]));
     var id = info.sub.toLowerCase();
     if (info.kind === 'user-multi') id = 'multi.' + info.user.toLowerCase() + '.' + info.name.toLowerCase();
@@ -4017,6 +4025,7 @@
   function digestSource(info, posts) {
     var sortName = info.usedSort || info.sort;
     var windowName = sortName === info.sort ? info.t : '';
+    var bounded = info.kind === 'subreddit' || info.kind === 'home';
     var lines = [
       info.kind === 'search' ? 'Matching search posts' + (info.sub ? ' in r/' + info.sub : '') :
         (info.kind === 'home' ? 'Personalized Reddit Home feed (sample of posts loaded on the page)' :
@@ -4035,10 +4044,10 @@
         : '';
       var where = post.subreddit ? 'r/' + post.subreddit + ': ' : '';
       lines.push('[T' + (index + 1) + '] ' + where + post.title);
-      if (url && info.kind !== 'subreddit') lines.push('url: ' + url);
+      if (url && info.kind !== 'subreddit' && info.kind !== 'home') lines.push('url: ' + url);
       if (info.kind !== 'search') lines.push('score ' + post.score + ', ' + post.comments + ' comments' + (post.flair ? ', flair ' + post.flair : ''));
-      if (post.selftext) lines.push('body: ' + (info.kind === 'subreddit' ? oneLine(post.selftext, 225) : post.selftext));
-      if (post.commentsText) lines.push('sampled replies: ' + (info.kind === 'subreddit' ? oneLine(post.commentsText, 445) : post.commentsText));
+      if (post.selftext) lines.push('body: ' + (bounded ? oneLine(post.selftext, 225) : post.selftext));
+      if (post.commentsText) lines.push('sampled replies: ' + (bounded ? oneLine(post.commentsText, 445) : post.commentsText));
       if (!hasDigestEvidence(post)) lines.push('TITLE ONLY: do not infer an outcome from this entry.');
       lines.push('');
     });
@@ -4793,8 +4802,8 @@
       box.dataset.state = 'waiting-for-home';
       return;
     }
-    // A cached Home digest must match the sampled posts. Scrolling doesn't
-    // start another digest; use the refresh control to sample again.
+    // Home and subreddit digests reuse the exact loaded sample. They refresh
+    // on a completed pagination batch, not on scrolling by itself.
     var renderedPosts = info.kind === 'subreddit' ? info.renderedPosts : null;
     var sample = home ? homePosts : renderedPosts;
     var storageKey = sample ? keyName + (home ? '.' : '.visible.replies2.') + sample.map(function (post) { return post.id; }).join(',') : keyName;
@@ -4844,7 +4853,7 @@
         return;
       }
       showDigestStatus(box, 'Reading a sample of posts and replies…');
-      await enrichDigestPosts(posts, function () { return alive && my === digestToken; }, info.kind === 'subreddit');
+      await enrichDigestPosts(posts, function () { return alive && my === digestToken; }, info.kind === 'subreddit' || home);
       if (!alive || my !== digestToken) return;
       posts = posts.filter(function (post) { return !post.pinned; });
       if (!posts.length) {
@@ -4888,8 +4897,8 @@
         homeTab: info.homeTab || '',
         evidenceCount: evidenceCount,
         replyCount: posts.filter(function (post) { return !!post.commentsText; }).length,
-        replyEligible: info.kind === 'subreddit' ? posts.filter(function (post) { return post.comments > 0 || !!post.commentsText; }).length : undefined,
-        replyUnknown: info.kind === 'subreddit' ? posts.filter(function (post) { return post.commentCountKnown === false && !post.commentsText; }).length : 0,
+        replyEligible: (info.kind === 'subreddit' || home) ? posts.filter(function (post) { return post.comments > 0 || !!post.commentsText; }).length : undefined,
+        replyUnknown: (info.kind === 'subreddit' || home) ? posts.filter(function (post) { return post.commentCountKnown === false && !post.commentsText; }).length : 0,
         listingCount: posts.length,
         feedName: info.feedName || ''
       };
@@ -4911,7 +4920,7 @@
     var existing = document.getElementById('rts-digest');
     var search = info && info.kind === 'search';
     var home = info && info.kind === 'home';
-    if (!home) lastHomeDigestSample = null;
+    if (!home) { lastHomeDigestSample = null; homeWarmup = null; }
     if (!home && homeDigestBox) {
       digestToken++;
       homeDigestBox.remove();
@@ -4956,10 +4965,29 @@
     var key = digestCacheKey(info);
     syncQuestionBox(box, info, key);
     var subreddit = info.kind === 'subreddit';
-    var batch = subreddit ? subredditDigestBatches.get(key) : null;
+    var batch = (subreddit || home) ? feedDigestBatches.get(key) : null;
     if (batch && batch.pending > 0) return;
     var revision = String(batch ? batch.revision : 0);
-    var newBatch = subreddit && Number(revision) > Number(box.dataset.batchRevision || 0);
+    var newBatch = (subreddit || home) && Number(revision) > Number(box.dataset.batchRevision || 0);
+    if (home && (force || newBatch || box.dataset.key !== key || !box.dataset.state || box.dataset.state === 'waiting-for-home')) {
+      info.homePosts = takeHomeDigestSample(info, scrapeHomePosts(document), visibleHomeFeedRoot(document));
+      if (!force && info.homePosts.length) {
+        var warm = homeSampleIsStable(homeWarmup, key + ':' + revision, info.homePosts.map(function (post) { return post.id; }).join(','), Date.now());
+        homeWarmup = warm.state;
+        if (!warm.ready) {
+          if (!homeWarmupTimer) homeWarmupTimer = setTimeout(function () { homeWarmupTimer = 0; queueSync(); }, 1150);
+          return;
+        }
+      }
+      // Ignore no-op pagination at the sample cap. Keep the existing digest.
+      var signature = info.homePosts.map(function (post) { return post.id; }).join(',');
+      if (newBatch && !force && box.dataset.key === key && box.dataset.state === 'ready' && box.dataset.homePostIds === signature) {
+        box.dataset.batchRevision = revision;
+        return;
+      }
+      box.dataset.homePostIds = signature;
+      box.dataset.batchRevision = revision;
+    }
     if (!force && !newBatch && box.dataset.key === key && box.dataset.state) {
       if (home && box.dataset.state === 'waiting-for-home') {
         info.homePosts = takeHomeDigestSample(info, scrapeHomePosts(document), visibleHomeFeedRoot(document));
@@ -5181,6 +5209,9 @@
       scrapeDigestPosts: scrapeDigestPosts,
       scrapeHomePosts: scrapeHomePosts,
       takeHomeDigestSample: takeHomeDigestSample,
+      homeSampleIsStable: homeSampleIsStable,
+      feedDigestBatchKey: feedDigestBatchKey,
+      digestSource: digestSource,
       syncDigest: syncDigest,
       onCardVisible: onCardVisible,
       scanFeed: scanFeed,
