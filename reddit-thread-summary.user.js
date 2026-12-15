@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Reddit Thread Summary
 // @namespace    https://github.com/mongkokman91/reddit-thread-summary
-// @version      1.1.48
+// @version      1.1.49
 // @description  AI TL;DR at the top of a Reddit thread, plus a short AI recap under posts in feeds.
 // @author       mongkokman91
 // @license      MIT
@@ -3474,6 +3474,28 @@
   var pausedFeedSources = new WeakMap();
   var originalFeedLoading = new WeakMap();
   var activeFeedLoads = new WeakSet();
+  var subredditDigestBatches = new Map();
+
+  function subredditDigestBatchKey(href, doc) {
+    var info = subredditFeed(href, doc);
+    return info && info.kind === 'subreddit' ? digestCacheKey(info) : '';
+  }
+
+  function startSubredditDigestBatch(href, doc) {
+    var key = subredditDigestBatchKey(href, doc);
+    if (!key) return null;
+    var batch = subredditDigestBatches.get(key) || { pending: 0, revision: 0 };
+    subredditDigestBatches.set(key, batch);
+    batch.pending++;
+    return batch;
+  }
+
+  function finishSubredditDigestBatch(batch, grew) {
+    if (!batch) return;
+    batch.pending--;
+    if (grew) batch.revision++;
+    queueSync();
+  }
 
   function isFeedSentinel(el) {
     if (!el || !el.getAttribute || String(el.tagName || '').toUpperCase() !== 'FACEPLATE-PARTIAL') return false;
@@ -3569,6 +3591,7 @@
     }
     if (activeFeedLoads.has(sentinel)) return;
     activeFeedLoads.add(sentinel);
+    var digestBatch = startSubredditDigestBatch(location.href, document);
     button.disabled = true;
     button.textContent = 'Loading…';
     var before = countFeedPosts();
@@ -3579,6 +3602,7 @@
       else sentinel.setAttribute('loading', 'eager');
     } catch (err) {
       activeFeedLoads.delete(sentinel);
+      finishSubredditDigestBatch(digestBatch, false);
       applyInfiniteScroll();
       button.disabled = false;
       button.textContent = 'Load more posts';
@@ -3592,6 +3616,7 @@
       if (!grew && !gone && tries < 40) return;
       clearInterval(timer);
       activeFeedLoads.delete(sentinel);
+      finishSubredditDigestBatch(digestBatch, grew);
       applyInfiniteScroll();
       if (!button.isConnected) return;
       var stillThere = document.querySelector('faceplate-partial[slot="load-after"], .rts-feed-sentinel');
@@ -4112,7 +4137,7 @@
   }
 
   function scrapeSubredditPosts(doc, info, allLoaded) {
-    var root = homeFeedRoot(doc);
+    var root = visibleHomeFeedRoot(doc);
     if (!root) return [];
     return scrapeDigestPosts(doc, root, info.sub, allLoaded);
   }
@@ -4756,7 +4781,9 @@
     }
     // A cached Home digest must match the sampled posts. Scrolling doesn't
     // start another digest; use the refresh control to sample again.
-    var storageKey = home ? keyName + '.' + homePosts.map(function (post) { return post.id; }).join(',') : keyName;
+    var renderedPosts = info.kind === 'subreddit' ? info.renderedPosts : null;
+    var sample = home ? homePosts : renderedPosts;
+    var storageKey = sample ? keyName + (home ? '.' : '.visible.') + sample.map(function (post) { return post.id; }).join(',') : keyName;
     if (!force) {
       var cached = readDigestCache(storageKey);
       if (cached && my === digestToken) {
@@ -4775,7 +4802,7 @@
       showDigestError(box, 'The digest took too long. Try again.');
     }, SUMMARY_TIMEOUT_MS);
     try {
-      var posts = home ? homePosts : (info.kind === 'search' ? await fetchDigestPosts(info) : null);
+      var posts = sample || (info.kind === 'search' ? await fetchDigestPosts(info) : null);
       if (!alive || my !== digestToken) return;
       if (info.kind === 'search' && posts && !posts.length) {
         showDigestStatus(box, 'Waiting for results with dates within this filter…');
@@ -4912,15 +4939,33 @@
     applyTheme(box);
     var key = digestCacheKey(info);
     syncQuestionBox(box, info, key);
-    if (!force && box.dataset.key === key && box.dataset.state) {
+    var subreddit = info.kind === 'subreddit';
+    var batch = subreddit ? subredditDigestBatches.get(key) : null;
+    if (batch && batch.pending > 0) return;
+    var revision = String(batch ? batch.revision : 0);
+    var newBatch = subreddit && Number(revision) > Number(box.dataset.batchRevision || 0);
+    if (!force && !newBatch && box.dataset.key === key && box.dataset.state) {
       if (home && box.dataset.state === 'waiting-for-home') {
         info.homePosts = takeHomeDigestSample(info, scrapeHomePosts(document), visibleHomeFeedRoot(document));
         if (!info.homePosts.length) return;
-      } else if (info.kind === 'subreddit' && box.dataset.state === 'waiting-for-posts') {
-        info.renderedPosts = scrapeSubredditPosts(document, info);
-        if (!info.renderedPosts.length) return;
+      } else if (subreddit && box.dataset.state === 'waiting-for-posts') {
+        // Recheck this page until its real cards have rendered.
       } else if (box.dataset.state !== 'waiting-for-dates' ||
           !searchDigestPosts(info, document, location.href, Date.now()).length) return;
+    }
+    if (subreddit) {
+      var visible = scrapeSubredditPosts(document, info);
+      if (!visible.length) {
+        if (box.dataset.key !== key || box.dataset.state !== 'waiting-for-posts') {
+          digestToken++;
+          box.dataset.key = key;
+          box.dataset.state = 'waiting-for-posts';
+          showDigestStatus(box, 'Waiting for posts in this subreddit feed…');
+        }
+        return;
+      }
+      info.renderedPosts = visible;
+      box.dataset.batchRevision = revision;
     }
     runDigest(info, box, !!force);
   }
@@ -4946,12 +4991,12 @@
   function sync() {
     var href = location.href;
     syncPinnedVisibility();
+    if (!isThreadUrl(href)) applyInfiniteScroll();
     try { syncDigest(false); } catch (err) { /* keep the feed usable */ }
     if (!isThreadUrl(href)) {
       watchUrl = '';
       removePanel();
       scanFeed();
-      applyInfiniteScroll();
       return;
     }
     if (href !== watchUrl) {
