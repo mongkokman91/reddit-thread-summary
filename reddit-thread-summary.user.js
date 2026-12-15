@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Reddit Thread Summary
 // @namespace    https://github.com/mongkokman91/reddit-thread-summary
-// @version      1.1.51
+// @version      1.1.52
 // @description  AI TL;DR at the top of a Reddit thread, plus a short AI recap under posts in feeds.
 // @author       mongkokman91
 // @license      MIT
@@ -3838,7 +3838,13 @@
   function homeSampleIsStable(state, key, ids, now) {
     if (!state || state.key !== key) state = { key: key, start: now, changed: now, ids: '' };
     if (state.ids !== ids) { state.ids = ids; state.changed = now; }
-    return { state: state, ready: !!ids && (now - state.changed >= 1100 || now - state.start >= 4200) };
+    var shortBatch = ids.split(',').length < 10;
+    var quiet = now - state.changed >= 1100 && (!shortBatch || now - state.start >= 2800);
+    return { state: state, ready: !!ids && (quiet || now - state.start >= 4200) };
+  }
+
+  function isHomeStartupAppend(previous, next, deadline, used, now) {
+    return !used && now < deadline && !!previous && next.indexOf(previous + ',') === 0;
   }
 
   function homeDigestEnabled() {
@@ -4865,6 +4871,12 @@
         showDigest(box, { markdown: 'I could see the headlines, but couldn’t read enough of the posts or replies to draw an evidence-backed conclusion. Use the refresh button to try again.' });
         return;
       }
+      if (home) {
+        var coverage = box.querySelector('.rts-note');
+        if (coverage) coverage.textContent = evidenceCount + '/' + posts.length + ' post bodies or replies · ' +
+          posts.filter(function (post) { return !!post.commentsText; }).length + '/' +
+          posts.filter(function (post) { return post.comments > 0 || !!post.commentsText; }).length + ' posts with replies sampled';
+      }
       showDigestStatus(box, 'Writing the digest…');
       var generated = await callGemini({
         title: info.sub,
@@ -4969,10 +4981,19 @@
     if (batch && batch.pending > 0) return;
     var revision = String(batch ? batch.revision : 0);
     var newBatch = (subreddit || home) && Number(revision) > Number(box.dataset.batchRevision || 0);
-    if (home && (force || newBatch || box.dataset.key !== key || !box.dataset.state || box.dataset.state === 'waiting-for-home')) {
-      info.homePosts = takeHomeDigestSample(info, scrapeHomePosts(document), visibleHomeFeedRoot(document));
+    var watchKey = key + ':' + revision;
+    var lateHome = false;
+    if (home && !force && !newBatch && box.dataset.homeWatchKey === watchKey &&
+        box.dataset.homeLateUsed !== 'true' && Date.now() < Number(box.dataset.homeWatchUntil || 0)) {
+      var later = takeHomeDigestSample(info, scrapeHomePosts(document), visibleHomeFeedRoot(document));
+      var laterIds = later.map(function (post) { return post.id; }).join(',');
+      lateHome = isHomeStartupAppend(box.dataset.homePostIds, laterIds, Number(box.dataset.homeWatchUntil), false, Date.now());
+      if (lateHome) info.homePosts = later;
+    }
+    if (home && (force || newBatch || lateHome || box.dataset.key !== key || !box.dataset.state || box.dataset.state === 'waiting-for-home')) {
+      if (!info.homePosts) info.homePosts = takeHomeDigestSample(info, scrapeHomePosts(document), visibleHomeFeedRoot(document));
       if (!force && info.homePosts.length) {
-        var warm = homeSampleIsStable(homeWarmup, key + ':' + revision, info.homePosts.map(function (post) { return post.id; }).join(','), Date.now());
+        var warm = homeSampleIsStable(homeWarmup, watchKey + (lateHome ? ':late' : ''), info.homePosts.map(function (post) { return post.id; }).join(','), Date.now());
         homeWarmup = warm.state;
         if (!warm.ready) {
           if (!homeWarmupTimer) homeWarmupTimer = setTimeout(function () { homeWarmupTimer = 0; queueSync(); }, 1150);
@@ -4985,10 +5006,16 @@
         box.dataset.batchRevision = revision;
         return;
       }
+      if (lateHome) box.dataset.homeLateUsed = 'true';
+      else if (signature && box.dataset.homeWatchKey !== watchKey) {
+        box.dataset.homeWatchKey = watchKey;
+        box.dataset.homeWatchUntil = String(Date.now() + 8500);
+        box.dataset.homeLateUsed = 'false';
+      }
       box.dataset.homePostIds = signature;
       box.dataset.batchRevision = revision;
     }
-    if (!force && !newBatch && box.dataset.key === key && box.dataset.state) {
+    if (!force && !newBatch && !lateHome && box.dataset.key === key && box.dataset.state) {
       if (home && box.dataset.state === 'waiting-for-home') {
         info.homePosts = takeHomeDigestSample(info, scrapeHomePosts(document), visibleHomeFeedRoot(document));
         if (!info.homePosts.length) return;
@@ -5210,6 +5237,7 @@
       scrapeHomePosts: scrapeHomePosts,
       takeHomeDigestSample: takeHomeDigestSample,
       homeSampleIsStable: homeSampleIsStable,
+      isHomeStartupAppend: isHomeStartupAppend,
       feedDigestBatchKey: feedDigestBatchKey,
       digestSource: digestSource,
       syncDigest: syncDigest,
