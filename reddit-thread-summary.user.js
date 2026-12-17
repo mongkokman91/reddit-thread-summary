@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Reddit Thread Summary
 // @namespace    https://github.com/mongkokman91/reddit-thread-summary
-// @version      1.1.52
+// @version      1.1.53
 // @description  AI TL;DR at the top of a Reddit thread, plus a short AI recap under posts in feeds.
 // @author       mongkokman91
 // @license      MIT
@@ -325,7 +325,8 @@
     '  max-width: min(48vw, 175px); overflow: hidden; text-overflow: ellipsis;',
     '}',
     '#rts-panel .rts-quick-model:focus-visible, .rts-feed .rts-quick-model:focus-visible { outline: 2px solid var(--rts-accent); outline-offset: 2px; }',
-    '.rts-feed .rts-feed-top { display: flex; align-items: center; gap: 8px; }',
+    '.rts-feed .rts-feed-top { display: flex; align-items: center; gap: 6px; }',
+    '.rts-feed .rts-feed-refresh { appearance: none; min-width: 36px; min-height: 36px; flex: 0 0 auto; border: 1px solid var(--rts-border); border-radius: 8px; background: transparent; color: inherit; font: inherit; font-size: 18px; cursor: pointer; }',
     '.rts-feed .rts-feed-toggle {',
     '  appearance: none; border: 0; background: transparent; color: inherit;',
     '  display: flex; align-items: center; gap: 8px; width: 100%;',
@@ -1485,7 +1486,9 @@
           if (settled) return;
           settled = true;
           clearTimeout(timer);
-          resolve({ status: res.status, responseText: text });
+          var retryAfter = res.headers && res.headers.get('Retry-After');
+          resolve({ status: res.status, responseText: text,
+            responseHeaders: retryAfter ? 'Retry-After: ' + retryAfter : '' });
         });
       }, function () {
         if (settled) return;
@@ -1551,7 +1554,11 @@
         assertRunCurrent(isCurrent);
         if (res.status === 200 && looksLikeJson(res.responseText)) return parseJsonBody(res, kind, meta);
         if (res.status === 429 && kind === 'feed') {
-          recapRedditRetryAt = Date.now() + 60000;
+          var retryHeader = /(?:^|\r?\n)retry-after\s*:\s*([^\r\n]+)/i.exec(res.responseHeaders || '');
+          var value = retryHeader ? retryHeader[1].trim() : '';
+          var delayMs = /^\d+$/.test(value) ? Number(value) * 1000 : Date.parse(value) - Date.now();
+          recapRedditRetryAt = Math.max(recapRedditRetryAt, Date.now() +
+            (Number.isFinite(delayMs) && delayMs > 0 ? Math.max(1000, delayMs) : 60000));
           last = redditHttpError(429, kind, meta);
           break;
         }
@@ -3038,7 +3045,7 @@
     box.className = 'rts-feed';
     box.id = 'rts-feed-' + postId;
     box.dataset.postId = postId;
-    box.dataset.rtsVersion = '1.1.28';
+    box.dataset.rtsVersion = '1.1.53';
     box.setAttribute('data-collapsed', 'false');
     var toggle = document.createElement('button');
     toggle.type = 'button';
@@ -3057,6 +3064,20 @@
     var top = document.createElement('div');
     top.className = 'rts-feed-top';
     top.appendChild(toggle);
+    var refresh = document.createElement('button');
+    refresh.type = 'button';
+    refresh.className = 'rts-iconbtn rts-feed-refresh';
+    refresh.setAttribute('aria-label', 'Refresh this post recap');
+    refresh.title = 'Refresh this post recap';
+    refresh.textContent = '↻';
+    refresh.addEventListener('click', function (event) {
+      event.preventDefault();
+      event.stopPropagation();
+      var card = box.__rtsCard;
+      if (!card || cardPostId(card) !== postId) return;
+      requestFeedRecap(card, box);
+    });
+    top.appendChild(refresh);
     top.appendChild(buildQuickModelButton('feed'));
     box.appendChild(top);
     box.appendChild(body);
@@ -3068,7 +3089,9 @@
       if (!outer || outer === box) return;
       var innerLink = event.target && event.target.closest && event.target.closest('a');
       if (innerLink && box.contains(innerLink)) return;
-      event.preventDefault();
+      // Cancelling touchstart or touchend can suppress the synthesized click on Android.
+      // Only cancel the final activation, which could follow a surrounding card link.
+      if (event.type === 'click' || event.type === 'auxclick') event.preventDefault();
     }
     ['click', 'pointerdown', 'pointerup', 'mousedown', 'mouseup', 'touchstart', 'touchend', 'auxclick'].forEach(function (type) {
       box.addEventListener(type, keepTapOnRecap, false);
@@ -3084,17 +3107,18 @@
 
   function placeFeedBox(card, box) {
     if (!card || !card.parentElement || !box) return;
+    box.__rtsCard = card;
     if (card.nextElementSibling !== box) card.parentElement.insertBefore(box, card.nextSibling);
     syncGridColumn(box, card);
   }
 
-  function showFeedLoading(box) {
+  function showFeedLoading(box, message) {
     var body = box.querySelector('.rts-feed-body');
     if (!body) return;
     body.textContent = '';
     var status = document.createElement('p');
     status.className = 'rts-feed-status';
-    status.textContent = 'Reading comments…';
+    status.textContent = message || 'Reading comments…';
     body.appendChild(status);
   }
 
@@ -3207,6 +3231,32 @@
     }, delay || 0);
   }
 
+  function requestFeedRecap(card, box) {
+    if (!feedEnabled() || !card || !card.isConnected || !box || !box.isConnected ||
+        isPinnedCard(card) || cardPostId(card) !== box.dataset.postId) return;
+    var postId = box.dataset.postId;
+    var active = feedQueued[postId];
+    if (active) {
+      // A timeout banner may appear before the underlying request has returned.
+      // Remember one tap and retry only after it releases the slot.
+      if (active.timedOut) {
+        active.retryAfterActive = true;
+        showFeedLoading(box, 'Retry queued…');
+      }
+      return;
+    }
+    var item = { postId: postId, href: cardPermalink(card), box: box, card: card, attempts: 0 };
+    if (!item.href) {
+      showFeedError(box, "Couldn't find this post.");
+      return;
+    }
+    feedQueued[postId] = item;
+    feedQueue.unshift(item);
+    showFeedLoading(box, Date.now() < recapRedditRetryAt ?
+      'Retry queued. Waiting for Reddit’s rate limit…' : 'Reading comments…');
+    pumpFeed();
+  }
+
   function skipPinnedFeedItem(item) {
     if (item.box && item.box.isConnected) item.box.remove();
     delete feedQueued[item.postId];
@@ -3229,21 +3279,17 @@
         key = getKey();
       }
       if (!key) {
-        showFeedError(item.box, 'A Gemini API key is needed for recaps.');
+        showFeedError(item.box, 'A Gemini API key is needed for recaps.', retryRecap);
         delete feedQueued[item.postId];
         return;
       }
       function retryRecap() {
-        if (feedQueued[item.postId] || !item.card || !item.card.isConnected) return;
-        item.attempts = 0;
-        item.quiet = false;
-        feedQueued[item.postId] = true;
-        feedQueue.push(item);
-        pumpFeed();
+        requestFeedRecap(item.card, item.box);
       }
       var settled = false;
       var feedTimer = setTimeout(function () {
         if (settled) return;
+        item.timedOut = true;
         var lateBox = ensureItemBox(item);
         showFeedError(lateBox, 'The summary took too long. Try again.', retryRecap);
       }, SUMMARY_TIMEOUT_MS);
@@ -3305,31 +3351,41 @@
         delete feedQueued[item.postId];
         return;
       }
-      if (isRateLimitError(err) && item.attempts < 2) {
+      if (!item.retryAfterActive && isRateLimitError(err) && item.attempts < 2) {
         noteFeedRateLimit();
         item.attempts += 1;
         feedQueue.unshift(item);
         scheduleFeedPump(geminiBackoffMs);
         return;
       }
-      showFeedError(item.box, (err && err.message) ? err.message : 'Couldn\'t recap this post.');
+      showFeedError(item.box, (err && err.message) ? err.message : 'Couldn\'t recap this post.', function () {
+        requestFeedRecap(item.card, item.box);
+      });
       delete feedQueued[item.postId];
     }
   }
 
   function pumpFeed() {
-    if (!feedEnabled()) return;
-    while (feedJsonActive < FEED_JSON_CONCURRENCY && feedQueue.length) {
-      var item = feedQueue.shift();
-      feedJsonActive += 1;
-      processFeedItem(item).then(function () {
-        feedJsonActive -= 1;
-        pumpFeed();
-      }, function () {
-        feedJsonActive -= 1;
-        pumpFeed();
-      });
+    if (!feedEnabled() || !feedQueue.length) return;
+    var wait = recapRedditRetryAt - Date.now();
+    if (wait > 0) {
+      scheduleFeedPump(wait);
+      return;
     }
+    function start(item) {
+      if (!item.card || !item.card.isConnected || cardPostId(item.card) !== item.postId) {
+        if (feedQueued[item.postId] === item) delete feedQueued[item.postId];
+        return;
+      }
+      feedJsonActive += 1;
+      function done() {
+        feedJsonActive -= 1;
+        if (item.retryAfterActive) requestFeedRecap(item.card, item.box);
+        pumpFeed();
+      }
+      processFeedItem(item).then(done, done);
+    }
+    while (feedJsonActive < FEED_JSON_CONCURRENCY && feedQueue.length) start(feedQueue.shift());
   }
 
   function onCardVisible(card) {
@@ -3352,15 +3408,9 @@
     // to hide it, but don't put up a loading box until we know there's a discussion.
     if (quiet && !(cached && cached.markdown)) {
       if (feedQueued[id]) return;
-      feedQueued[id] = true;
-      feedQueue.push({
-        postId: id,
-        href: cardPermalink(card),
-        box: null,
-        card: card,
-        attempts: 0,
-        quiet: true
-      });
+      var item = { postId: id, href: cardPermalink(card), box: null, card: card, attempts: 0, quiet: true };
+      feedQueued[id] = item;
+      feedQueue.push(item);
       pumpFeed();
       return;
     }
@@ -3373,8 +3423,9 @@
     }
     if (feedQueued[id]) return;
     showFeedLoading(box);
-    feedQueued[id] = true;
-    feedQueue.push({ postId: id, href: cardPermalink(card), box: box, card: card, attempts: 0, search: search });
+    var item = { postId: id, href: cardPermalink(card), box: box, card: card, attempts: 0, search: search };
+    feedQueued[id] = item;
+    feedQueue.push(item);
     pumpFeed();
   }
 
