@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const vm = require('node:vm');
 const source = require('node:fs').readFileSync(__dirname+'/reddit-thread-summary.user.js','utf8');
 const ctx={__RTS_TEST__:true,URL,console};
-vm.runInNewContext(source.slice(0,source.indexOf('\n})();',source.indexOf('globalThis.__RTS__ ='))+6).replace('globalThis.__RTS__ = {','globalThis.__RTS__ = {wireNativeRecap,phoneFinding,staleNameRecap,'),ctx);
+vm.runInNewContext(source.slice(0,source.indexOf('\n})();',source.indexOf('globalThis.__RTS__ ='))+6).replace('globalThis.__RTS__ = {','globalThis.__RTS__ = {wireNativeRecap,phoneFinding,phoneThreadResult,prepareFeedSummary,staleNameRecap,'),ctx);
 const t=ctx.__RTS__;
 const posts=Array.from({length:12},(_,i)=>({id:'x'+(i+1),title:'Refund policy '+(i+1),subreddit:'demo',permalink:'/r/demo/comments/x'+(i+1)+'/refund/',replyEvidence:[{href:'https://www.reddit.com/r/demo/comments/x'+(i+1)+'/_/z1/',text:'(42) u/person: Refunded $37 yesterday.'}]}));
 assert.equal(t.DIGEST_MODEL,'gemini-helium');
@@ -151,13 +151,19 @@ assert.equal(t.geminiRequestBody({},'model',true,false,'recap','data').generatio
  const backup=await runNative();
  assert.match(backup.status,/gemini-4-hydrogen/);
  assert.equal(requests.length,3);
+ ctx.GM_xmlhttpRequest=opts=>{requests.push(opts);opts.onload(opts.url.includes('gemma-4-31b-it')?ok:capped)};
+ const cloud=await runNative();
+ assert.match(cloud.status,/gemma-4-31b-it/);
+ assert.equal(cloud.content.children[0].children[0].children.at(-1).href,verified[0].href);
+ assert.ok(!requests.at(-1).data.includes('private-author-name'));
  ctx.GM_xmlhttpRequest=opts=>{requests.push(opts);opts.onload(capped)};
  const fallback=await runNative();
  assert.match(fallback.status,/daily quota/);
  assert.equal(fallback.content.children.length,0);
  assert.match((await runNative()).status,/daily quota/);
- assert.equal(requests.length,5);
- assert.match(requests.at(-1).url,/gemini-3.8-flash/);
+ assert.equal(requests.length,8);
+ assert.match(requests.at(-2).url,/gemma-4-31b-it/);
+ assert.match(requests.at(-1).url,/gemma-4-26b-a4b-it/);
  for(const k of ['GM_getValue','GM_setValue','GM_deleteValue','GM_xmlhttpRequest'])delete ctx[k];
  console.log('PASS: successful recap, private-row exclusion, daily quota fallback, no repeat request');
  // A low-score practical reply must survive the root limit and beat empty approval.
@@ -254,6 +260,53 @@ assert.equal(t.geminiRequestBody({},'model',true,false,'recap','data').generatio
    answer=wrong;
    await assert.rejects(local(localRows),e=>e.type==='quota');
  }
+ const rowsPhone=[
+   {id:4,href:'/four/',text:'I switched to a personal modem and removed the rental fee.'},
+   {id:7,href:'/seven/',text:'I switched to paperless billing and removed the mailing fee.'}
+ ];
+ const leadPhone={summary:'A personal modem removed the rental fee for one subscriber.',ids:[1]};
+ const detailPhone={summary:'Paperless billing removed the mailing fee for a subscriber.',ids:[2]};
+ answer={findings:[leadPhone,leadPhone,detailPhone,{summary:'It saved a rental fee of $999.',ids:[1]}]};
+ const detailed=await t.phoneFinding(localKey,'Internet bill',rowsPhone,()=>true,true);
+ const renderedPhone=t.prepareFeedSummary(detailed.body,[],{commentRefs:rowsPhone.reduce((a,r)=>(a[r.id-1]=r,a),[])});
+ assert.ok(renderedPhone.includes('/four/') && renderedPhone.includes('/seven/') && !renderedPhone.includes('999'),renderedPhone);
+ assert.equal(detailed.body.split('\n').length,2);
+ answer={findings:[leadPhone]};
+ const thinPhone=await t.phoneFinding(localKey,'Internet bill',rowsPhone.slice(0,1),()=>true,true);
+ assert.equal(thinPhone.body.split('\n').length,1);
+ assert.equal(await t.phoneFinding(localKey,'Internet bill',[{text:'Thanks!'}],()=>true,true),null);
+ console.log('PASS: multi-point and thin phone recaps, citations, duplicate removal and unsupported prices');
+ const chatter={id:1,text:"It is my birthday! I can't wait to try it when I get home."};
+ const insult={id:3,text:"There is disagreement about the intelligence of users who ask which model they are using."};
+ assert.equal(await t.phoneFinding(localKey,'Which model?',[insult],()=>true,true),null);
+ const beforeChatter=seenPhone;
+ assert.equal(await t.phoneFinding(localKey,'Opus release',[chatter],()=>true,true),null);
+ assert.equal(seenPhone,beforeChatter);
+ answer={findings:[{summary:'The release coincided with a birthday and a rental fee.',ids:[1]},leadPhone]};
+ const social=await t.phoneFinding(localKey,'Modem rental',[chatter,rowsPhone[0]],()=>true,true);
+ assert.ok(social.body.includes('[C4]') && !social.body.includes('birthday'));
+ answer={findings:[{summary:'Users reported a lower rental fee with a personal modem.',ids:[1]}]};
+ assert.equal(await t.phoneFinding(localKey,'Modem rental',[rowsPhone[0]],()=>true,true),null);
+ assert.ok(t.staleNameRecap({model:'qwen-phone-thread-v2'}));
+ answer={summary:finding,ids:[1]};
+ const previews=[];
+ const streamed=await t.buildCheckedBrief([{...example,replyEvidence:[fix]}],'mock',()=>true,()=>{},
+   (meta,...args)=>local(JSON.parse(args[6]),meta),'',true,(rows,phone)=>{if(phone)previews.push(rows);});
+ assert.equal(previews.length,1);
+ assert.equal(previews[0][0].sources[0].href,fix.href);
+ assert.ok(previews[0][0].stamp && previews[0][0].checkedAt);
+ assert.equal(streamed.stories.length,1);
+ console.log('PASS: filtered social chatter, rejected false consensus, verified live preview, no duplicate final entry');
+ const phases=[];
+ answer={findings:[]};
+ const recovery=await t.phoneThreadResult(localKey,'Modem rental',[chatter,rowsPhone[0]],()=>true,msg=>{
+   phases.push(msg);
+   if(phases.length===2)answer=leadPhone;
+ });
+ assert.equal(phases.length,2);
+ assert.ok(recovery.body.includes('[C4]'));
+ assert.equal(await t.phoneThreadResult(localKey,'Modem rental',[chatter],()=>true),null);
+ console.log('PASS: focused retry preserved the original link and excluded chatter');
  pinned=true;
  const before=seenPhone;
  await assert.rejects(local(localRows),e=>e.type==='quota');
