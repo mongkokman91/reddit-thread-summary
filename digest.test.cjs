@@ -10,6 +10,22 @@ assert.equal(t.DIGEST_MODEL,'gemini-helium');
 assert.equal(t.thinkingConfigFor(t.DIGEST_MODEL).thinkingLevel,'low');
 assert.equal(t.classifyGeminiError(429,'{"error":{"status":"RESOURCE_EXHAUSTED","message":"daily quota"}}',t.DIGEST_MODEL).autoRetry,true);
 const make=i=>({label:'**Refund**',finding:'The buyer got $37 back. ([OP], ↗) C7, C13',refs:['E'+i+'_1']});
+const example={...posts[0],title:'Lower your internet bill',selftext:'Call support and request a discount on your internet bill.'};
+const emptyReplies=Array.from({length:16},(_,i)=>({text:'Exactly!',href:'https://www.reddit.com/r/demo/comments/x1/_/q'+i+'/'}));
+const fix={text:'Actually, ask for the retention team instead. The billing desk cannot change the renewal rate.',depth:1,parent:emptyReplies[15].href,href:'https://www.reddit.com/r/demo/comments/x1/_/useful/'};
+const sampled=t.homeReplyEvidence(emptyReplies.concat(fix),example.title);
+assert.ok(sampled.some(r=>r.href===fix.href)&&sampled.some(r=>r.href===fix.parent));
+const discussion=t.homeEvidenceCards([{...example,replyEvidence:[fix]}]);
+assert.equal(t.homeEvidenceCards([{...example,replyEvidence:[]}]).length,0);
+const attempt=finding=>t.readBrief(JSON.stringify({thread1:[{label:'Internet bills',finding,refs:['E1_1','E1_2']}]}),discussion).stories;
+assert.equal(attempt('A commenter suggested calling support to request a discount on your internet bill.').length,0);
+assert.equal(attempt('A customer suggested asking for the retention team because billing cannot change the renewal rate.').length,1);
+assert.equal(t.replyValue('Exactly!',t.replyTerms(example.title),false)<0,true);
+assert.equal(t.verifyNativeRecapClaims([{body:'A voter received $37.',ids:[1,2]}],[{text:'I received $37.',href:posts[0].replyEvidence[0].href},{text:'I did too.',href:posts[1].replyEvidence[0].href}]).length,0);
+for(const kind of ['home','subreddit','search','combined','user-multi','me-multi']){
+ const k=t.digestCacheKey({kind,sub:'demo',name:'demo',user:'test',parts:['demo','other'],query:'check',sort:'new'});
+ assert.match(k,/\.v87\./);
+}
 const cards=t.homeEvidenceCards(posts);
 const reaction=t.homeEvidenceCards([{...posts[0],selftext:'pog',replyEvidence:[]}]);
 assert.equal(t.readBrief(JSON.stringify({thread1:[{...make(1),finding:'The author simply expressed excitement.'}]}),reaction).stories.length,0);
@@ -49,9 +65,12 @@ assert.equal(t.geminiRequestBody({},'model',true,false,'recap','data').generatio
  assert.equal(t.nativeRetryDelay({type:'quota',retryMs:120000}),0);
  assert.equal(t.nativeRetryDelay({type:'timeout'}),3000);
  assert.equal(t.nativeRetryDelay({type:'safety'}),0);
- const excerpt=(id,n)=>({href:'https://www.reddit.com/r/demo/comments/'+id+'/_/c'+n+'/',text:'This is a long enough source comment about refund '+n});
- const x=excerpt('one',1),y=excerpt('one',2),z=excerpt('two',3);
- assert.deepEqual(Array.from(t.nativeTopExcerpts([x,x,y,z,{...x,text:'Contact person@example.com for more details'}])),[x,z,y]);
+ let reads=0;
+ const fakeRead=async()=>{reads++;return [{data:{children:[{data:{id:'shared'}}]}}]};
+ ctx.setTimeout=(fn,ms)=>setTimeout(fn,ms).unref();
+ await Promise.all([t.sharedDiscussion('shared',fakeRead),t.sharedDiscussion('shared',fakeRead)]);
+ assert.equal(reads,1);
+ await assert.rejects(t.sharedDiscussion('wrong',fakeRead),/Wrong discussion/);
  const feedURL='https://www.reddit.com/r/demo/comments/?limit=100&screen_view_count=2&ext-referrer=DIRECT';
  const meta={display_name:'Demo',name:'t5_demo',subreddit_type:'public',quarantine:false,over18:false};
  const fetched=[];
@@ -126,14 +145,44 @@ assert.equal(t.geminiRequestBody({},'model',true,false,'recap','data').generatio
  assert.match((await runNative()).status,/limited to public/);
  assert.equal(requests.length,1);
  community=meta;
- response={status:429,responseText:JSON.stringify({error:{status:'RESOURCE_EXHAUSTED',message:'daily quota'}})};
+ const ok=response;
+ const capped={status:429,responseText:JSON.stringify({error:{status:'RESOURCE_EXHAUSTED',message:'daily quota'}})};
+ ctx.GM_xmlhttpRequest=opts=>{requests.push(opts);opts.onload(opts.url.includes('gemini-4-hydrogen')?ok:capped)};
+ const backup=await runNative();
+ assert.match(backup.status,/gemini-4-hydrogen/);
+ assert.equal(requests.length,3);
+ ctx.GM_xmlhttpRequest=opts=>{requests.push(opts);opts.onload(capped)};
  const fallback=await runNative();
- assert.match(fallback.status,/daily quota.*excerpts/);
- assert.equal(fallback.content.children[0].children[0].children.at(-1).href,verified[0].href);
- assert.match((await runNative()).status,/daily quota.*excerpts/);
- assert.equal(requests.length,2);
+ assert.match(fallback.status,/daily quota/);
+ assert.equal(fallback.content.children.length,0);
+ assert.match((await runNative()).status,/daily quota/);
+ assert.equal(requests.length,5);
+ assert.match(requests.at(-1).url,/gemini-3.8-flash/);
  for(const k of ['GM_getValue','GM_setValue','GM_deleteValue','GM_xmlhttpRequest'])delete ctx[k];
  console.log('PASS: successful recap, private-row exclusion, daily quota fallback, no repeat request');
+ // A low-score practical reply must survive the root limit and beat empty approval.
+ const discussionPost={...example,comments:null,commentCountKnown:false};
+ const entry=(id,score,body)=>({kind:'t1',data:{id,body,score,author:'sample',link_id:'t3_x1',parent_id:'t3_x1'}});
+ const listing=[{data:{children:[{kind:'t3',data:{id:'x1',title:example.title,subreddit:'demo',num_comments:17}}]}},
+   {data:{children:[...emptyReplies.map((r,i)=>entry('a'+i,100-i,r.text)),entry('useful',1,fix.text)]}}];
+ ctx.fetch=async()=>({status:200,text:async()=>JSON.stringify(listing)});
+ ctx.setTimeout=(fn,ms)=>setTimeout(fn,ms).unref();
+ const report=await t.enrichHomeReplies([discussionPost],()=>true);
+ assert.equal(report.sampled,1);
+ assert.equal(discussionPost.replyEvidence[0].href,fix.href);
+ const fixture=async(thread,key,model,status,unused,instruction,feed,data)=>{
+    const evidence=JSON.parse(data).thread1.evidence;
+    const correction=evidence.find(e=>e.text.includes('retention team'));
+    assert.ok(correction);
+    return {model,text:JSON.stringify({thread1:[{label:'Internet bills',finding:'A subscriber suggested asking for the retention team because billing cannot change the renewal rate.',refs:[correction.id]}]})};
+ };
+ for(const [path,kind] of [['/','home'],['/r/demo/','subreddit'],['/search/?q=internet','search'],['/r/demo+other/','combined'],['/me/m/news/','me-multi'],['/user/test/m/news/','user-multi']]){
+    const info=t.subredditFeed('https://www.reddit.com'+path);
+    assert.equal(info.kind,kind);
+    const res=await t.buildCheckedBrief([discussionPost],'',()=>true,()=>{},fixture,t.digestCacheKey(info));
+    assert.equal(res.stories[0].sources[0].href,fix.href);
+ }
+ console.log('PASS: low-vote solution survives 16 reactions across Home, subreddit, search and custom feed routes');
  delete ctx.location;
  delete ctx.document;
  delete ctx.fetch;
