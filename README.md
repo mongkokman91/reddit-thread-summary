@@ -105,15 +105,15 @@ Each box is labeled **AI recap**, follows the light or dark theme, and collapses
 
 A recap is saved per post for six hours. Opening that thread shows the saved recap in the TL;DR panel immediately, then replaces it with the full discussion summary. A full summary saved from a thread is reused as the feed recap, so that post is not sent to Gemini twice.
 
-## Home and subreddit digests
+## Home, subreddit, search and custom feed digests
 
-On Home and individual subreddits, the digest looks for what replies add to the post. It prioritizes practical tips, corrections, disagreement and first-hand results. When a discussion has usable replies, the first **↗** on a finding opens a supporting comment. When only the post is available, a substantive post can still support a finding. There is no separate source list.
+The digest looks for what a reader would miss by reading the post alone. It favors specific workarounds, exceptions, corrections and outcomes. A finding must cite a reply that adds information, and the first **↗** opens the supporting comment. The script skips post-only summaries.
 
-The digest checks up to the last 25 eligible loaded threads, excluding ads and pinned posts. It samples up to 12 replies per thread, including follow-ups when available. **Load more posts** moves the window forward. The coverage count tracks distinct threads with linked findings. Expand the uncovered threads to see what was skipped and why.
+The digest reviews up to 25 eligible posts. It reads nested replies and ranks candidates before selecting up to 12 comments per thread. A useful low-score correction can outrank a popular reaction. Parent comments stay with follow-ups when available. Search uses loaded results within the date filter. Expand the uncovered threads to see what was skipped.
 
 Gemini drafts and reviews findings in batches. The script checks source links against the sampled evidence and retries omissions. A connection across discussions needs support from both readings. Each pass can use API quota. Results are cached for up to six hours, and unchanged discussions can be reused when the feed order changes. **↻** requests a fresh digest.
 
-The default digest model is `gemini-helium` with `gemini-3.5-flash-lite` as fallback when busy or rate-limited. An explicit feed model or **Flash-Lite only** overrides that default. The header reports which model answered. Custom feeds and search use separate digest logic.
+Home and individual subreddit digests try `gemini-helium` first. Search, custom feeds and recent comment recaps start with `gemini-3.5-flash-lite`. If a model is unavailable, the script can try the remaining presets in order of Flash-Lite, Hydrogen and 3.8 Flash. Each has its own limits. **Flash-Lite only** keeps these recaps on Flash-Lite.
 
 ## Recent comments
 
@@ -123,7 +123,7 @@ For automatic recaps, the script checks community metadata with your Reddit sess
 
 Gemini receives eligible comment text, thread titles, dates and local reference numbers. The script adds the inline ↗ links locally. The **Subreddit digest** option controls automatic comment recaps. **↻** manually sends readable comments from the current batch to Gemini without automatic public verification.
 
-If Gemini reaches its daily quota, the panel shows labeled excerpts from the current batch and pauses automatic requests for that recap model until the daily reset. A temporary timeout or short rate limit can trigger one retry. These features require Reddit to load the page.
+If a model reaches its daily quota, the script pauses requests to that model for digests and comment recaps until the daily reset. If no model can finish, the panel explains the problem. It never substitutes raw comments for a recap.
 
 ## Infinite scroll
 
@@ -143,7 +143,7 @@ If the fallback also fails, the recap card shows an error and offers a retry.
 
 ## Privacy
 
-Home and subreddit digests send the sampled post and reply text to Google for drafting and review. Turn off **Home feed digest** and **Subreddit digest** to disable these automatic digests.
+Home, subreddit, search and custom feed digests send sampled post and reply text to Google for drafting and review. **Home feed digest**, **Subreddit digest** (also controls search and comment recaps) and **Digest on custom feeds** control automatic digests.
 
 For each uncached thread or feed post the script requests that post's `.json` (title, post body, link, and a trimmed set of high-score comments and replies) and sends that text to Google's Gemini API. Reddit cookies are included on the thread request so a post you can already see while logged in (NSFW, quarantined) can be summarized. The API key and cached summaries stay in the userscript manager's storage.
 
