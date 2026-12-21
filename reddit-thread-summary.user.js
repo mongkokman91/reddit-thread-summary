@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Reddit Thread Summary
 // @namespace    https://github.com/mongkokman91/reddit-thread-summary
-// @version      1.1.66
+// @version      1.1.67
 // @description  AI TL;DR at the top of a Reddit thread, plus a short AI recap under posts in feeds.
 // @author       mongkokman91
 // @license      MIT
@@ -2240,7 +2240,7 @@
   function buildPanel() {
     var panel = document.createElement('section');
     panel.id = 'rts-panel';
-    panel.dataset.rtsVersion = '1.1.66';
+    panel.dataset.rtsVersion = '1.1.67';
     panel.setAttribute('role', 'region');
     panel.setAttribute('aria-label', 'AI TL;DR of the discussion');
     panel.addEventListener('click', function (event) {
@@ -3043,7 +3043,7 @@
     box.className = 'rts-feed';
     box.id = 'rts-feed-' + postId;
     box.dataset.postId = postId;
-    box.dataset.rtsVersion = '1.1.66';
+    box.dataset.rtsVersion = '1.1.67';
     box.setAttribute('data-collapsed', 'false');
     var toggle = document.createElement('button');
     toggle.type = 'button';
@@ -4016,7 +4016,7 @@
   }
 
   function digestCacheKey(info) {
-    if (info.kind === 'home') return 'rts.digest.home.v9.' + info.host + '.' + (info.homeTab || 'default') + '.' + info.sort + '.' + (info.t || '-');
+    if (info.kind === 'home') return 'rts.digest.home.v10.' + info.host + '.' + (info.homeTab || 'default') + '.' + info.sort + '.' + (info.t || '-');
     if (info.kind === 'search') return 'rts.digest.search.v11.' + encodeURIComponent(JSON.stringify([info.sub.toLowerCase(), info.query, info.sort, info.t, info.scope]));
     var id = info.sub.toLowerCase();
     if (info.kind === 'user-multi') id = 'multi.' + info.user.toLowerCase() + '.' + info.name.toLowerCase();
@@ -4467,6 +4467,19 @@
     return Number.isFinite(delay) && delay > 0 ? Math.max(60000, delay) : 60000;
   }
 
+  function homeReplyEvidence(refs) {
+    var seen=new Set(), roots=[], followups=[];
+    (refs||[]).forEach(function(row){
+      if(!row.href || seen.has(row.href))return;
+      seen.add(row.href);
+      (row.depth>0?followups:roots).push(row);
+    });
+    // Keep independent reactions and nested corrections; a depth-first slice can fill up on one branch.
+    var rows=roots.slice(0,4).concat(followups.slice(0,4));
+    if(rows.length<8)rows=rows.concat(roots.slice(4),followups.slice(4)).slice(0,8);
+    return rows.map(function(row){return {text:oneLine(row.text,420),href:row.href,depth:row.depth};});
+  }
+
   async function enrichHomeReplies(posts, stillCurrent) {
     var deadline = Date.now() + 35000;
     var report = { attempted:0, sampled:0, notFound:0, failed:0, stopped:'' };
@@ -4500,7 +4513,7 @@
           var thread=parseThread(json);
           if (typeof payload.num_comments==='number') { post.comments=payload.num_comments; post.commentCountKnown=true; }
           if (payload.selftext) post.selftext=cleanBlock(payload.selftext,3600);
-          post.replyEvidence=thread.commentRefs?.slice(0,6).map(function(row){return {text:oneLine(row.text,370),href:row.href};})||[];
+          post.replyEvidence=homeReplyEvidence(thread.commentRefs);
           post.commentsText=usableReplySample(thread.commentsText);
           if (post.commentsText) report.sampled++;
           return;
@@ -4887,7 +4900,7 @@
       if(replies){
         var precise=p.replyEvidence||[];
         if(precise.some(function(row){return row.href;})){
-          lines.push('REPLIES:\n'+precise.map(function(row,j){return (row.href?'[R'+n+'.'+(j+1)+'] ':'(context only) ')+row.text;}).join('\n'));
+          lines.push('REPLIES:\n'+precise.map(function(row,j){return (row.href?'[R'+n+'.'+(j+1)+'] ':'(context only) ')+(row.depth>0?'(follow-up) ':'')+row.text;}).join('\n'));
         }else lines.push('REPLIES [R'+n+']:\n'+replies);
       }
       lines.push('');
@@ -4911,7 +4924,7 @@
       }))return;
       var words=body.replace(/\[[RT]\d+(?:\.\d+)?\]/gi,'').replace(/[^\p{L}\p{N}]+/gu,' ').trim().toLowerCase();
       if(!words || posts.some(function(p){return String(p.title||'').replace(/[^\p{L}\p{N}]+/gu,' ').trim().toLowerCase()===words;}))return;
-      if((isLead||isClose) && !usefulBottomLine(body))return;
+      if((isLead||isClose) && (!usefulBottomLine(body) || new Set(ids.map(function(m){return Number(m[2]);})).size<2))return;
       if(ids.every(function(x){return x[1].toUpperCase()==='T';}) &&
           !/\b(?:reports?|claims?|says?|describes?|estimates?|according to|the poster|the author|the post|alleged|unverified)\b/i.test(body)){
         body='The poster reports: '+body;
@@ -4930,9 +4943,15 @@
       replyCount > 0
         ? 'Prioritize discoveries from REPLIES: answers, results, what worked or failed, meaningful disagreement, practical caveats, or a concrete number. Cite these with the exact visible reply ID such as [R1.2]. Use [R1] only if the supplied reply block has that ID and no individual reply IDs. Cite a substantive BODY detail with [T1]-style IDs only when it adds something the title does not. Never claim a commenter proved an unverified claim.'
         : 'No replies were sampled. Summarize only concrete facts, reports and questions visible in the post bodies. Do not claim the community agrees or that any question was resolved.',
-      'Use hyphen bullets with at least one exact [R1.2] or [T1] source token per bullet. Before keeping a point, ask whether someone who only read the titles would learn something new. If not, omit it. An unanswered question is not a finding. Do not target one bullet per post or any fixed count.',
+      'Read across the entire batch before writing. Prefer a useful finding from each unrelated thread that actually has one over multiple restatements from the first newsworthy thread. If one thread has several material points, combine them in one entry with the necessary citations. Do not force every thread into the digest, or invent a common theme. A Home SYNTHESIS or IMPLICATION must draw from at least two distinct threads; if none share a useful theme, omit it. Individual sections stand on their own.',
+      'Keep factual claims and opinions distinct. If replies dispute a claim or report a change, cite the counterpoint or newer report alongside the original, rather than presenting either as settled. For policy, coverage, eligibility, money or legal claims, name who reported it and do not claim external verification or make recommendations not supported by the supplied replies. A cited hypothesized reason is still a hypothesis. Distinguish a suggested option from a confirmed equivalent.',
+      'Use hyphen bullets with exact [R1.2] or [T1] source tokens. Omit unanswered questions and points someone would already know from the headlines. Don’t repeat any bullet as the synthesis. Use as many entries as the evidence warrants, not a fixed count.',
       'Keep names, dates and numbers accurate. Prefer concrete results and what limits them. Use post bodies for firsthand outcomes, not speculation; cite replies for corrections or corroboration. A high-scoring opinion is not consensus. Skip title-only entries and filler.'
     ].join('\n');
+  }
+
+  function homeCitedThreadCount(markdown) {
+    return new Set(Array.from(String(markdown||'').matchAll(/\[(?:R|T)(\d+)(?:\.\d+)?\]/gi),function(m){return Number(m[1]);})).size;
   }
 
   function homeDigestEvidenceNote(rec) {
@@ -4965,6 +4984,8 @@
         if (rec.replyUnknown) bits.push(rec.replyUnknown + ' unknown reply counts');
         if (homeView && rec.replyIssue) bits.push(rec.replyIssue === 'rate-limited' ? 'Reddit rate-limited replies' : rec.replyIssue === 'denied' ? 'Reddit denied the reply requests' : 'Some reply requests failed');
       }
+      if(homeView && rec.citedThreads===1 && rec.evidenceCount>1)bits.push('Thread spotlight · 1 thread cited');
+      else if(homeView && rec.citedThreads>1)bits.push(rec.citedThreads+' threads cited');
       if (rec.cachedAt) bits.push(ageLabel(rec.cachedAt));
       note.textContent = bits.filter(Boolean).join(' · ');
     }
@@ -5127,6 +5148,7 @@
         kind: info.kind,
         homeTab: info.homeTab || '',
         evidenceCount: evidenceCount,
+        citedThreads: home ? homeCitedThreadCount(evidenceMarkdown) : undefined,
         replyCount: posts.filter(function (post) { return !!post.commentsText; }).length,
         repliesSampled:home ? posts.reduce(function(n,p){return n+(p.replyEvidence?.length||0);},0):undefined,
         replyEligible: (info.kind === 'subreddit' || home) ? posts.filter(function (post) { return post.comments > 0 || !!post.commentsText; }).length : undefined,
