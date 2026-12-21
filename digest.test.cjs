@@ -57,7 +57,47 @@ const body=t.geminiRequestBody({briefSchema:t.digestSchema(cards)},'model',true,
 assert.equal(body.generationConfig.responseSchema.required.length,13);
 assert.equal(body.generationConfig.responseMimeType,'application/json');
 assert.equal(t.geminiRequestBody({},'model',true,false,'recap','data').generationConfig.responseSchema,undefined);
+async function verifyCloudRoutes(make){
+  function check(ok,why){if(!ok)throw Error(why);}
+  const first='gemma-4-31b-it',second='gemma-4-26b-a4b-it',lite='gemini-3.5-flash-lite';
+  async function attempt({ask=false,mode={},success=first,minute=false}={}){
+    const calls=[];
+    const t=make(mode,o=>{
+      const model=o.url.split('/').pop().split(':')[0];
+      calls.push(model);
+      const ok=model===success;
+      o.onload({status:ok?200:429,responseText:JSON.stringify(ok?{candidates:[{content:{parts:[{text:'test recap'}]}}]}:
+        {error:{status:'RESOURCE_EXHAUSTED',message:minute&&model.startsWith('gemma')?'requests per minute':'daily quota'}})});
+    });
+    try{
+      const result=await t.callGemini({title:'test',authors:[],commentsText:'reply'},'mock',ask?t.getFeedModel(lite):t.getModel(),null,false,'test',ask,ask?'question':undefined,()=>true);
+      return {result,calls,t};
+    }catch(e){return {error:e.message,calls,t};}
+  }
+  const ask=await attempt({ask:true});
+  check(ask.result?.model===first&&ask.calls.join()=== [lite,first].join(),'Ask bypassed Gemma');
+  const thread=await attempt({success:second});
+  check(thread.result?.model===second&&thread.calls.join()===['gemini-4-hydrogen',lite,first,second].join(),'thread order');
+  const limited=await attempt({minute:true,success:''});
+  check(/31B rate limit/.test(limited.error)&&/26B rate limit/.test(limited.error)&&!/daily/.test(limited.error),'stale daily error');
+  const pinned=await attempt({mode:{'rts.quickModelMode':'lite'}});
+  check(pinned.calls.join()===lite&&/Flash-Lite only/.test(pinned.error),'explicit Lite');
+  const auto=await attempt({ask:true,mode:{'rts.quickModelMode':'auto','rts.feedModel':lite}});
+  check(auto.result?.model===first,'Auto overrides stale preference');
+  const attrs={'data-rts-model-surface':'feed'},button={getAttribute:k=>attrs[k],setAttribute:(k,v)=>attrs[k]=v};
+  const box={querySelector:sel=>sel==='.rts-quick-model'?button:null};
+  thread.t.setRecapWriter(box,thread.result.model);
+  check(button.textContent==='Gemma 4 26B · Auto','actual writer missing');
+  thread.t.setRecapWriter(box,'');
+  check(button.textContent==='Auto','stale writer during load');
+}
 (async()=>{
+ await verifyCloudRoutes((mode,mock)=>{
+   const sandbox={__RTS_TEST__:true,URL,setTimeout,clearTimeout,GM_getValue:(k,d)=>mode[k]??d,GM_setValue:(k,v)=>mode[k]=v,GM_xmlhttpRequest:mock};
+   vm.runInNewContext(source.slice(0,source.indexOf('\n})();',source.indexOf('globalThis.__RTS__ ='))+6).replace('globalThis.__RTS__ = {','globalThis.__RTS__ = {setRecapWriter,'),sandbox);
+   return sandbox.__RTS__;
+ });
+ console.log('PASS: Ask and thread Gemma failover, quota messages, explicit Lite, Auto and writer display');
  // A signed-in listing is eligible only when public metadata and visible
  // comment IDs agree. Do not request a second comments listing.
  assert.equal(t.nativeRetryDelay({type:'quota',retryMs:9000}),9250);
