@@ -139,7 +139,15 @@ Tampermonkey and Violentmonkey check that URL on their own schedule (Tampermonke
 
 Reddit's post list and thread JSON are requested from the page itself, with the browser session, because the extension request on Android was getting a 403 even while you were logged in. If that is blocked, the script tries the extension and then old Reddit. A digest can still be written from the posts already on the screen. A 403 says it could not load that subreddit's post list, and mentions NSFW or quarantine only when the post is actually marked that way. The digest heading, refresh button, and collapse caret stay on one line.
 
-If the fallback also fails, the recap card shows an error and offers a retry.
+## Optional phone fallback
+
+When eligible Gemini requests run out of capacity, a paired phone can summarize individual threads, feed cards, subreddit comment listings and discussion digests. The phone processes one discussion at a time. It must return a paraphrase with supporting IDs. The script checks the IDs against the same discussion, screens unsupported figures, and retains the existing digest and comment link checks. Old quote-only results are ignored. A listing samples up to eight discussions and shows up to four verified takeaways.
+
+Use **Pair on-phone comment backup** in the userscript menu, then **Test on-phone comment backup**. The script accepts the local model service’s 48-character hex pairing key or an eight-digit, single-use code from a compatible temporary pairing helper on `127.0.0.1:37355`. Pair each script separately. The key stays in userscript storage. Use **Disable on-phone comment backup** to forget it. Flash-Lite-only mode excludes the phone.
+
+The local service needs to be running and reachable at `http://127.0.0.1:37354/v1/chat/completions` as `qwen-phone`. With an already authorized Android device, `adb forward tcp:37354 tcp:37354` connects the desktop to the phone’s loopback port. Reconnect after an ADB disconnect and restart the model if Android stops it. Keep the server bound to loopback and require authentication. The script installs no model. Processing uses phone resources and may be slower with the screen off or multiple requests queued.
+
+If no backup succeeds, the recap card offers a retry.
 
 ## Privacy
 
