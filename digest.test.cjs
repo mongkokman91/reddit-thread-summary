@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const vm = require('node:vm');
 const source = require('node:fs').readFileSync(__dirname+'/reddit-thread-summary.user.js','utf8');
 const ctx={__RTS_TEST__:true,URL,console};
-vm.runInNewContext(source.slice(0,source.indexOf('\n})();',source.indexOf('globalThis.__RTS__ ='))+6).replace('globalThis.__RTS__ = {','globalThis.__RTS__ = {wireNativeRecap,'),ctx);
+vm.runInNewContext(source.slice(0,source.indexOf('\n})();',source.indexOf('globalThis.__RTS__ ='))+6).replace('globalThis.__RTS__ = {','globalThis.__RTS__ = {wireNativeRecap,phoneFinding,staleNameRecap,'),ctx);
 const t=ctx.__RTS__;
 const posts=Array.from({length:12},(_,i)=>({id:'x'+(i+1),title:'Refund policy '+(i+1),subreddit:'demo',permalink:'/r/demo/comments/x'+(i+1)+'/refund/',replyEvidence:[{href:'https://www.reddit.com/r/demo/comments/x'+(i+1)+'/_/z1/',text:'(42) u/person: Refunded $37 yesterday.'}]}));
 assert.equal(t.DIGEST_MODEL,'gemini-helium');
@@ -230,6 +230,35 @@ assert.equal(t.geminiRequestBody({},'model',true,false,'recap','data').generatio
  assert.equal(quota.retryMs,9000);assert.equal(quota.reason,'quota');
  assert.equal(t.classifyGeminiError(429,'{"error":{"status":"RESOURCE_EXHAUSTED","message":"daily quota"}}',t.FALLBACK_MODEL).reason,'daily');
  assert.equal((await t.buildCheckedBrief(posts,'',()=>false,()=>{},mock)).stories.length,0);
+ const localKey='a'.repeat(48), fakePhone='dot-local-comment-model-key-v1';
+ const localRows=[{thread:'internet bills',id:1,comment:'Exactly!'},{thread:'internet bills',id:2,comment:'Ask for the retention team instead because billing cannot change the renewal rate.'}];
+ let seenPhone=0,pinned=false;
+ ctx.GM_getValue=(k,d)=>k===fakePhone?localKey:k==='rts.quickModelMode'&&pinned?'lite':k.startsWith('rts.nativeDaily.')?Date.now()+60000:d;
+ const finding='A subscriber suggested asking for the retention team because billing cannot change the renewal rate.';
+ let answer={summary:finding,ids:[1]};
+ Object.assign(ctx,{setTimeout,clearTimeout,GM_xmlhttpRequest(opts){
+   assert.equal(opts.url,'http://127.0.0.1:37354/v1/chat/completions');
+   assert.equal(opts.anonymous,true);
+   seenPhone++;
+   const r={choices:[{finish_reason:'stop',message:{content:JSON.stringify(answer)}}]};
+   queueMicrotask(()=>opts.onload({status:200,responseText:JSON.stringify(r)}));
+ }});
+ const local=(input,meta={})=>t.callDigestModel(meta,'mock',t.DIGEST_MODEL,null,false,'',true,JSON.stringify(input),()=>true);
+ const recap=await local(localRows);
+ assert.equal(recap.model,'qwen-phone-summary');
+ assert.equal(recap.text,'- '+finding+' [2]');
+ const brief=await local({thread1:{topic:example.title,evidence:discussion[0].rows}},{briefSchema:{}});
+ assert.equal(t.readBrief(brief.text,discussion).stories[0].sources[0].href,fix.href);
+ assert.ok(t.staleNameRecap({model:'qwen-phone'}));
+ for(const wrong of [{picks:[1]},{summary:localRows[1].comment,ids:[1]},{summary:finding,ids:[9]},{summary:finding+' It saved $48.',ids:[1]},{summary:finding+' It always works.',ids:[1]}]){
+   answer=wrong;
+   await assert.rejects(local(localRows),e=>e.type==='quota');
+ }
+ pinned=true;
+ const before=seenPhone;
+ await assert.rejects(local(localRows),e=>e.type==='quota');
+ assert.equal(seenPhone,before);
+ console.log('PASS: phone fallback, exact remapping, stale quotes, overclaims, invented amounts and Lite-only');
  console.log('PASS: cache reshuffle, edited evidence, outage, attribution, quota timing and cancellation');
  console.log('PASS: nested OP updates, reply-first links, post-only rejection, scoped references, short replies, wrong amounts, clean arrows, structured mode, damaged draft, missing threads and pagination batches');
 })().catch(e=>{console.error(e);process.exitCode=1});
