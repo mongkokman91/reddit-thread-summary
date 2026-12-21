@@ -1,6 +1,6 @@
 # Reddit Thread Summary
 
-A Tampermonkey / Violentmonkey userscript that puts an AI **TL;DR of the discussion** at the top of a Reddit thread. It is meant to be read on a phone: one consensus paragraph, the themes people actually argued about, and the concrete advice buried in the comments.
+A Tampermonkey / Violentmonkey userscript that puts an AI **TL;DR of the discussion** at the top of a Reddit thread. It is meant to be read on a phone: a short orientation when useful and one list of the important things people said or tried.
 
 It starts on its own when a thread opens. There is no button to press. Moving from one thread to another inside Reddit (the site does that without a full page load) starts a new summary, and opening a thread you have already summarized is instant for six hours.
 
@@ -14,21 +14,10 @@ The header uses the thread's real comment count:
 
 Someone's Pixel camera keeps blowing out night shots. **The consensus is that locking exposure on the dark part of the scene, not Night Sight, fixes it.** A few people still prefer a third-party camera app.
 
-Here are the key themes from the thread:
+- **Exposure lock:** Tap the dark area and drag exposure down; `u/ada` said Night Sight was making the streetlights bloom.
+- **App alternative:** `u/linus` got cleaner frames in **Open Camera** at manual ISO 200.
 
-- **Exposure lock:** `u/ada` said to tap the dark area and drag exposure down, and that **Night Sight** was making the streetlights bloom.
-- **App alternative:** `u/linus` had cleaner frames from **Open Camera** with manual ISO.
-
-**Actionable takeaways**
-
-- **Lock exposure first:** tap the subject, hold, then slide exposure down (`u/ada`).
-- **Skip the stock camera for neon:** `u/linus` shot at **ISO 200** in Open Camera.
-
-A handful of replies wandered into a Samsung argument. Not useful for this fix.
-
-**Actionable takeaways** is always included, with at least one bullet and at most five. On a joke or other light thread, that bullet can be the insight, the best joke, or the general vibe instead of a how-to. The list is not padded out to five.
-
-Shorter threads (under 15 comments) stay short: the consensus paragraph, at most two theme bullets, and one or two takeaways. Names are taken from the thread. The model is told not to invent usernames, and any `u/` name that was not in the thread is dropped.
+Tips, evidence, disagreements, and caveats share one list, with no fixed bullet count or mandatory closing paragraph. A brief thread may only need a sentence. Existing saved recaps display in the same layout when reopened, without another model call; previously clipped details cannot be recovered from the saved copy. Names are taken from the thread. A username not present in the source is replaced with “a commenter.”
 
 ## Install on Lemur (OnePlus and other Android phones)
 
@@ -131,7 +120,7 @@ The digest is one Gemini call, using the feed model (`gemini-3.5-flash-lite` unl
 
 `https://raw.githubusercontent.com/mongkokman91/reddit-thread-summary/main/reddit-thread-summary.user.js`
 
-Tampermonkey and Violentmonkey check that URL on their own schedule (Tampermonkey: the extension's settings, "Check for userscript updates"). **An update is installed only when `@version` in the file is higher than the installed version.** Editing the script on `main` without bumping `@version` does not roll out. The version in this repo is `1.1.5`.
+Tampermonkey and Violentmonkey check that URL on their own schedule (Tampermonkey: the extension's settings, "Check for userscript updates"). **An update is installed only when `@version` in the file is higher than the installed version.** Editing the script on `main` without bumping `@version` does not roll out. The version in this repo is `1.1.54`.
 
 Reddit's post list and thread JSON are requested from the page itself, with the browser session, because the extension request on Android was getting a 403 even while you were logged in. If that is blocked, the script tries the extension and then old Reddit. A digest can still be written from the posts already on the screen. A 403 says it could not load that subreddit's post list, and mentions NSFW or quarantine only when the post is actually marked that way. The digest heading, refresh button, and collapse caret stay on one line.
 
