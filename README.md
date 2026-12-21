@@ -115,6 +115,16 @@ Gemini drafts and reviews findings in batches. The script checks source links ag
 
 The default digest model is `gemini-helium` with `gemini-3.5-flash-lite` as fallback when busy or rate-limited. An explicit feed model or **Flash-Lite only** overrides that default. The header reports which model answered. Custom feeds and search use separate digest logic.
 
+## Recent comments
+
+Open a subreddit's **Comments** link to see its newest 10, 25, 50 or 100 comments. The script automatically ranks that batch by score. Ties keep Reddit's original order, and comments without visible scores come last. Changing the batch size fetches the newest comments again.
+
+For automatic recaps, the script checks community metadata with your Reddit session. It uses the loaded comments that Reddit labels public and checks the community, comment ID and permalink. It skips gated communities, hidden or removed comments and AutoModerator. There is no second request for a comment listing.
+
+Gemini receives eligible comment text, thread titles, dates and local reference numbers. The script adds the inline ↗ links locally. The **Subreddit digest** option controls automatic comment recaps. **↻** manually sends readable comments from the current batch to Gemini without automatic public verification.
+
+If Gemini reaches its daily quota, the panel shows labeled excerpts from the current batch and pauses automatic requests for that recap model until the daily reset. A temporary timeout or short rate limit can trigger one retry. These features require Reddit to load the page.
+
 ## Infinite scroll
 
 **Disable infinite scroll** is on by default. On new Reddit (www, the phone layout, and the other shreddit hosts) the feed no longer loads the next page by itself. A **Load more posts** button at the bottom loads the next batch when you tap it. Old Reddit already has next and previous page links, and those are left as they are. Turn the menu item off to go back to Reddit's automatic loading.
