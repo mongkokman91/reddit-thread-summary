@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Reddit Thread Summary
 // @namespace    https://github.com/mongkokman91/reddit-thread-summary
-// @version      1.1.94
+// @version      1.1.95
 // @description  AI TL;DR at the top of a Reddit thread, plus a short AI recap under posts in feeds.
 // @author       mongkokman91
 // @license      MIT
@@ -544,6 +544,7 @@
   }
 
   function getFeedModel(fallback) {
+    if(fallback && quickModelMode()==='auto')return fallback;
     var quick = !fallback && quickModelChoice();
     if (quick) return quick;
     var defaultModel = fallback || DEFAULT_MODEL;
@@ -2062,12 +2063,23 @@
   }
   async function callGemini(thread, key, requested, onStatus, allowSessionFallback, systemText, feed, userOverride, isCurrent) {
     const tryReserves = async (err,failedModel) => {
-      if (userOverride || requested === FALLBACK_MODEL ||
-          !(isOverloadError(err) || err?.autoRetry || isRateLimitError(err))) throw err;
+      if (!(isOverloadError(err) || err?.autoRetry || isRateLimitError(err))) throw err;
       assertRunCurrent(isCurrent);
+      const liteOnly=()=>quickModelMode()==='lite' || (quickModelMode()!=='auto' &&
+        gmGet(feed?KEY_FEED_MODEL:KEY_MODEL,'')===FALLBACK_MODEL);
+      const restricted=()=>Object.assign(new Error('Flash-Lite only is selected. '+err.message+' Select Auto to allow Gemma.'),{type:err.type,fallbackReason:err.fallbackReason});
+      if(liteOnly())throw restricted();
+      const failures=[];
+      function record(reserve,paused){
+        const reason=paused?.reason;
+        const why=reason==='daily'?'daily limit':reason==='quota'?'rate limit':reason==='unavailable'?'unavailable':'temporarily unavailable';
+        const wait=paused?.until?Math.max(1,Math.ceil((paused.until-Date.now())/1000)):0;
+        failures.push(readableModel(reserve)+' '+why+(wait && reason!=='daily'?' (retry in '+wait+'s)':''));
+      }
       for(const reserve of CLOUD_RESERVES){
-        if(quickModelMode()==='lite')throw err;
-        if(modelCooldown(reserve))continue;
+        if(liteOnly())throw restricted();
+        const paused=modelCooldown(reserve);
+        if(paused){record(reserve,paused);continue;}
         if(onStatus)onStatus('Checking replies with '+reserve+'…');
         try{
           const text=await generateOnceOrRetryOverload(thread,key,reserve,systemText,feed,onStatus,userOverride,isCurrent);
@@ -2076,10 +2088,13 @@
         }catch(failure){
           if(!(isRateLimitError(failure)||isOverloadError(failure)||['empty','timeout','network'].includes(failure.type)))throw failure;
           markModelCooldown(reserve,failure.fallbackReason||'overload',failure.retryMs);
+          record(reserve,modelCooldown(reserve));
         }
       }
+      const unavailable=Object.assign(new Error('No cloud recap available. '+failures.join(' · ')),{type:'reserves'});
+      if(userOverride)throw unavailable;
       const k = phoneRecapKey();
-      if (!k) throw err;
+      if (!k) throw unavailable;
       const source=thread.commentRefs?.length?thread.commentRefs:String(thread.commentsText||'').split('\n').map(text=>({text}));
       const rows=source.map((row,i)=>{
         const line=String(row.text||'').replace(/^\s*\(-?\d+\)\s*/u,'');
@@ -2090,7 +2105,7 @@
       if(onStatus)onStatus('Checking the replies on your phone…');
       const found=await phoneThreadResult(k,thread.title||'',rows,isCurrent,onStatus);
       if(!found){
-        if(Date.now()<phoneRecapPause || phoneRecapKey()!==k || quickModelMode()==='lite')throw err;
+        if(Date.now()<phoneRecapPause || phoneRecapKey()!==k || quickModelMode()==='lite')throw unavailable;
         throw Object.assign(Error('No specific takeaway could be verified from these replies.'),{type:'empty'});
       }
       return {text:found.body,sampledComments:found.sampled??null,model:'qwen-phone-thread-v4',fallbackFrom:failedModel,fallbackReason:'unavailable'};
@@ -2406,6 +2421,8 @@
 
   function readableModel(model) {
     if (!model || typeof model !== 'string') return '';
+    if (model === 'gemma-4-31b-it') return 'Gemma 4 31B';
+    if (model === 'gemma-4-26b-a4b-it') return 'Gemma 4 26B';
     if (model === DIGEST_MODEL) return 'Helium';
     if (model === DEFAULT_MODEL) return 'Hydrogen';
     if (model === FALLBACK_MODEL) return 'Flash-Lite';
@@ -2418,7 +2435,7 @@
 
   function quickModelChoiceFor(surface) {
     var model = surface === 'feed' ? getFeedModel() : getModel();
-    if (model === DEFAULT_MODEL) return { label: 'Hydrogen first', next: 'lite' };
+    if (model === DEFAULT_MODEL) return { label: 'Auto', next: 'lite' };
     if (model === FALLBACK_MODEL) return { label: 'Flash-Lite only', next: 'auto' };
     return { label: readableModel(model), next: 'auto' };
   }
@@ -2426,11 +2443,19 @@
   function renderQuickModelButton(button) {
     var surface = button.getAttribute('data-rts-model-surface');
     var choice = quickModelChoiceFor(surface);
-    var next = choice.next === 'lite' ? 'Flash-Lite only' : 'Hydrogen first';
-    if (button.textContent !== choice.label) button.textContent = choice.label;
-    button.title = 'Use ' + next + ' for future thread and feed recaps. Hydrogen first falls back to Flash-Lite if needed.';
-    button.setAttribute('aria-label', (surface === 'feed' ? 'Feed' : 'Thread') +
-      ' recap choice: ' + choice.label + '. Switch both to ' + next);
+    var next = choice.next === 'lite' ? 'Flash-Lite only' : 'Auto';
+    var writer=readableModel(button.getAttribute('data-rts-writer'));
+    var label=writer ? writer+' · '+choice.label : choice.label;
+    if(button.textContent!==label)button.textContent=label;
+    button.title=(writer?'Written by '+writer+'. ':'')+'Mode: '+choice.label+'. Switch future recaps to '+next+'. Auto allows Gemma fallback.';
+    button.setAttribute('aria-label',button.title);
+  }
+
+  function setRecapWriter(container,model){
+    var button=container.querySelector('.rts-quick-model');
+    if(!button || !button.setAttribute || !button.getAttribute)return;
+    button.setAttribute('data-rts-writer',model||'');
+    renderQuickModelButton(button);
   }
 
   function syncQuickModelButtons() {
@@ -2460,7 +2485,7 @@
   function buildPanel() {
     var panel = document.createElement('section');
     panel.id = 'rts-panel';
-    panel.dataset.rtsVersion = '1.1.92';
+    panel.dataset.rtsVersion = '1.1.95';
     panel.setAttribute('role', 'region');
     panel.setAttribute('aria-label', 'AI TL;DR of the discussion');
     panel.addEventListener('click', function (event) {
@@ -2594,6 +2619,7 @@
         panel.dataset.rtsRecapModel = '';
       }
     }
+    setRecapWriter(panel,panel.dataset.rtsRecapModel);
     if (error) error.textContent = opts.error || '';
     show(error, !!opts.error);
     if (action) {
@@ -3264,7 +3290,7 @@
     box.className = 'rts-feed';
     box.id = 'rts-feed-' + postId;
     box.dataset.postId = postId;
-    box.dataset.rtsVersion = '1.1.92';
+    box.dataset.rtsVersion = '1.1.95';
     box.setAttribute('data-collapsed', 'false');
     var toggle = document.createElement('button');
     toggle.type = 'button';
@@ -3332,6 +3358,7 @@
   }
 
   function showFeedLoading(box, message) {
+    setRecapWriter(box,'');
     var body = box.querySelector('.rts-feed-body');
     if (!body) return;
     body.textContent = '';
@@ -3342,6 +3369,7 @@
   }
 
   function fillFeedBox(box, rec) {
+    setRecapWriter(box,rec.model);
     var body = box.querySelector('.rts-feed-body');
     if (!body) return;
     body.innerHTML = renderMarkdown(singleRecapList(rec.markdown));
@@ -3355,6 +3383,7 @@
 
   function showFeedError(box, message, onRetry) {
     if (!box || !box.querySelector) return;
+    setRecapWriter(box,'');
     var body = box.querySelector('.rts-feed-body');
     if (!body) return;
     body.textContent = '';
@@ -4955,7 +4984,7 @@
         var text = stripModelChrome(result.text || '').trim();
         if (!text) throw new Error('Gemini returned no answer.');
         showQuestionAnswer(answer, text, posts);
-        status.textContent = coverage;
+        status.textContent = coverage+' Written by '+readableModel(result.model);
       } catch (err) {
         if (current()) status.textContent = err && err.message ? err.message : 'Could not answer this question.';
       } finally {
@@ -5471,7 +5500,7 @@
     var checkedView=Array.isArray(rec.checkedStories);
     if(summary && checkedView)renderCheckedDigest(summary,rec);
     else if(summary)summary.innerHTML=renderMarkdown(singleRecapList(homeView ? repairHomeDigestLabels(rec.markdown) : (rec.markdown || '')));
-    box.dataset.rtsVersion='1.1.92';
+    box.dataset.rtsVersion='1.1.95';
     var visibleThreads=checkedView && summary?new Set(Array.from(summary.querySelectorAll('a[href]'),function(a){return threadIdFromUrl(a.href);}).filter(Boolean)).size:0;
     var title = box.querySelector('.rts-title');
     if (title && homeView) {
@@ -5904,7 +5933,7 @@
     var defaults=[FALLBACK_MODEL,DEFAULT_MODEL,'gemini-3.8-flash',...CLOUD_RESERVES];
     if(requested!==DIGEST_MODEL && !defaults.includes(requested))
       return callGemini(thread,key,requested,status,false,system,feed,data,live);
-    var pinned=quickModelMode()==='lite' || gmGet(KEY_FEED_MODEL,'')===FALLBACK_MODEL;
+    var pinned=quickModelMode()==='lite' || (quickModelMode()!=='auto' && gmGet(KEY_FEED_MODEL,'')===FALLBACK_MODEL);
     var candidates=pinned?[FALLBACK_MODEL]:Array.from(new Set([requested].concat(defaults)));
     var last,reason='quota';
     for(var model of candidates){
