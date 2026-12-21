@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Reddit Thread Summary
 // @namespace    https://github.com/mongkokman91/reddit-thread-summary
-// @version      1.1.63
+// @version      1.1.64
 // @description  AI TL;DR at the top of a Reddit thread, plus a short AI recap under posts in feeds.
 // @author       mongkokman91
 // @license      MIT
@@ -146,6 +146,9 @@
   ].join('\n');
 
   var STYLES = [
+    '.rts-inline-comment-feed { display:inline-flex; align-items:center; margin-inline-start:.5em; padding:.15em .48em; min-height:1.8em; border:1px solid currentColor; border-radius:.5em; color:inherit; text-decoration:none; white-space:nowrap; vertical-align:middle; line-height:1.25; font:500 12px/1.25 system-ui,sans-serif; }',
+    '.rts-inline-comment-feed:hover { text-decoration:underline; }',
+    '.rts-inline-comment-feed:focus-visible { outline:2px solid currentColor; outline-offset:2px; }',
     '.rts-takeaway { border-inline-start: 3px solid currentColor; padding-inline-start: .65em; font-weight: 550; }',
     '.rts-summary a, .rts-feed-body a, .rts-native-recap a { text-decoration: underline; text-underline-offset: .16em; }',
     '.rts-summary strong, .rts-feed-body strong, .rts-native-recap strong { font-weight: 700; }',
@@ -2218,7 +2221,7 @@
   function buildPanel() {
     var panel = document.createElement('section');
     panel.id = 'rts-panel';
-    panel.dataset.rtsVersion = '1.1.63';
+    panel.dataset.rtsVersion = '1.1.64';
     panel.setAttribute('role', 'region');
     panel.setAttribute('aria-label', 'AI TL;DR of the discussion');
     panel.addEventListener('click', function (event) {
@@ -3018,7 +3021,7 @@
     box.className = 'rts-feed';
     box.id = 'rts-feed-' + postId;
     box.dataset.postId = postId;
-    box.dataset.rtsVersion = '1.1.63';
+    box.dataset.rtsVersion = '1.1.64';
     box.setAttribute('data-collapsed', 'false');
     var toggle = document.createElement('button');
     toggle.type = 'button';
@@ -5095,8 +5098,6 @@
     }
   }
 
-  var COMMENT_FEED_PINS = 'rts.comment-feeds.pinned.v1';
-
   function commentFeedRoute(path) {
     if (/^\/(?:home\/?|following\/?)?$/i.test(path)) return {kind:'home'};
     var m = path.match(/^\/r\/([a-z0-9_]{2,21})(?:\/(hot|new|top|rising|controversial|best|comments))?\/?$/i);
@@ -5135,24 +5136,6 @@
     order.forEach(function(node){frag.appendChild(node);});
     table.insertBefore(frag,next && next.parentElement===table ? next : null);
   }
-
-  function commentFeedNames(doc) {
-    var pins = gmGet(COMMENT_FEED_PINS,null);
-    if (Array.isArray(pins)) return pins.filter(nativeCommentFeedURL);
-    var candidates = ['NationalVisaCenter'];
-    doc.querySelectorAll('nav a[href^="/r/"], #left-sidebar-container a[href^="/r/"], main shreddit-post[subreddit-prefixed-name]').forEach(function (node) {
-      var sub = node.getAttribute('subreddit-prefixed-name')?.replace(/^r\//i,'');
-      if (!sub) {
-        var m=(node.getAttribute('href') || '').match(/^\/r\/([a-z0-9_]{2,21})\/?$/i);
-        sub=m && m[1];
-      }
-      if (sub) candidates.push(sub);
-    });
-    return candidates.filter(function(sub,i,all){
-      return nativeCommentFeedURL(sub) && all.findIndex(function(name){return name.toLowerCase()===sub.toLowerCase();})===i;
-    }).slice(0,4);
-  }
-
 
   function nativeRecapRows(cards, sub) {
     var rows=[], seen=new Set();
@@ -5253,19 +5236,48 @@
     return anchors;
   }
 
-  function homeCommentFeedNames(doc,pins) {
-    var result=[], seen=new Set();
-    function add(sub){
-      if(!nativeCommentFeedURL(sub) || seen.has(sub.toLowerCase()))return;
-      seen.add(sub.toLowerCase());result.push(sub);
+  function communityNameFromHref(a) {
+    var href=a.getAttribute('href')||'';
+    var match=/^(?:https:\/\/((?:www\.|old\.|new\.|sh\.)?reddit\.com))?\/r\/([a-z0-9_]{2,21})\/?$/i.exec(href);
+    return match && (!match[1] || HOSTS[match[1].toLowerCase()]) &&
+      !AGGREGATE_SUBS[match[2].toLowerCase()] ? match[2] : null;
+  }
+
+  function placeInlineCommentFeed(doc,host,after,sub) {
+    if(!host || !after || !nativeCommentFeedURL(sub))return;
+    var current=after.nextElementSibling;
+    if(current?.classList.contains('rts-inline-comment-feed')){
+      if(current.dataset.sub===sub.toLowerCase())return;
+      current.remove();
     }
-    pins.forEach(add);
-    communityCommentAnchors(doc).forEach(function(a){
-      if(a.classList.contains('rts-community-comments'))return;
-      var m=/^\/r\/([a-z0-9_]{2,21})\/?$/i.exec(a.getAttribute('href')||'');
-      if(m)add(m[1]);
+    var link=doc.createElement('a');
+    link.className='rts-inline-comment-feed';
+    link.dataset.sub=sub.toLowerCase();
+    link.href=nativeCommentFeedURL(sub);
+    link.textContent='Comments feed';
+    link.setAttribute('aria-label','Open r/'+sub+' comment feed');
+    bindCommentShortcut(link,sub);
+    // Do not pass the shortcut click to Reddit's clickable post card.
+    link.addEventListener('click',function(event){event.stopPropagation();});
+    after.after(link);
+  }
+
+  function syncInlineCommentFeeds(doc,route) {
+    doc.querySelectorAll('shreddit-post [id^="feed-post-credit-bar"] a[data-testid="subreddit-name"][href], .thing.link a.subreddit[href]').forEach(function(a){
+      var sub=communityNameFromHref(a,doc);
+      if(!sub)return;
+      var hover=a.closest('faceplate-hovercard');
+      var name=hover||a;
+      if(name.parentElement?.closest('a'))return;
+      placeInlineCommentFeed(doc,name.parentElement,name,sub);
     });
-    return result;
+    if(!route || route.kind!=='sub')return;
+    var headings=Array.from(doc.querySelectorAll('main h1, #subgrid-container h1, h1'));
+    var title=headings.find(function(h){return h.textContent.trim().toLowerCase()==='r/'+route.sub.toLowerCase();});
+    if(title?.parentElement && !title.closest('a')){
+      title.style.display='inline';
+      placeInlineCommentFeed(doc,title.parentElement,title,route.sub);
+    }
   }
 
   function syncCommunityCommentLinks(doc) {
@@ -5286,7 +5298,7 @@
       link.className='rts-community-comments';
       link.dataset.sub=m[1].toLowerCase();
       link.href=nativeCommentFeedURL(m[1]);
-      link.textContent='Comments';
+      link.textContent='Comments feed';
       link.style.cssText='display:inline-block;margin-inline:6px;padding:3px 7px;border:1px solid currentColor;border-radius:999px;font-size:12px;white-space:nowrap;';
       link.setAttribute('aria-label','r/'+m[1]+' comments');
       bindCommentShortcut(link,m[1]);
@@ -5468,19 +5480,15 @@
     var old=document.getElementById('rts-native-comment-feeds');
     var route=commentFeedRoute(location.pathname);
     syncCommunityCommentLinks(document);
-    if (!route) { if(old)old.remove(); return; }
-    var info=route.kind==='home'?{kind:'home'}:{kind:'subreddit',sub:route.sub};
-    var table=route.kind==='comments'?document.querySelector('#siteTable'):null;
-    var digest=document.getElementById('rts-digest');
-    var anchor=table?{node:table,position:'before'}:
-      digest && digest.dataset.kind===info.kind?{node:digest,position:'before'}:findDigestAnchor(document,info);
+    syncInlineCommentFeeds(document,route);
+    if (!route || route.kind!=='comments') { if(old)old.remove(); return; }
+    var table=document.querySelector('#siteTable');
+    var anchor=table?{node:table,position:'before'}:null;
     if(!anchor?.node?.parentElement){if(old)old.remove();return;}
     if(table && !Array.from(table.children).some(function(card){return card.matches('.thing.comment');})) {
       if(old)old.remove();return;
     }
-    var pins=commentFeedNames(document);
-    var names=route.kind==='home'?homeCommentFeedNames(document,pins):pins;
-    var signature=route.kind+'|'+location.pathname+'|'+location.search+'|'+names.join(',');
+    var signature=location.pathname+'|'+location.search;
     if (old?.dataset.signature===signature && old.isConnected && old.parentElement===anchor.node.parentElement &&
         (route.kind!=='comments' || old.rtsCommentTable===table)) return;
     if(old)old.remove();
@@ -5490,38 +5498,20 @@
     box.setAttribute('aria-label','Comment feeds');
     box.style.cssText='display:flex;align-items:center;flex-wrap:wrap;gap:6px;margin:10px 0;padding:8px 0;';
     var title=document.createElement('strong');
-    title.textContent=route.kind==='comments'?'Sort this comment batch:':'Comment feeds:';
+    title.textContent='Sort this comment batch:';
     box.appendChild(title);
     function decorate(link) {
       link.style.cssText='font:inherit;display:inline-block;padding:5px 10px;border:1px solid currentColor;border-radius:999px;background:transparent;color:inherit;cursor:pointer;text-decoration:none;';
       return link;
     }
     var runNativeRecap=null;
-    function addLink(name,label) {
-      var url=nativeCommentFeedURL(name); if(!url)return;
-      var link=decorate(document.createElement('a'));
-      link.href=url; link.target='_blank'; link.rel='noopener noreferrer';
-      link.textContent=label; link.setAttribute('aria-label','Open r/'+name+' comment feed'); bindCommentShortcut(link,name); box.appendChild(link);
-    }
     function addButton(label,act) {
       var button=decorate(document.createElement('button'));
       button.type='button';button.textContent=label;
       button.addEventListener('click',function(event){if(event.isTrusted)act();});
       box.appendChild(button); return button;
     }
-    if(route.kind==='home') {
-      title.textContent='Comment feeds:';
-      names.forEach(function(sub){addLink(sub,'r/'+sub);});
-      if(!names.length){var tip=document.createElement('span');tip.textContent='Use Pin comments to Home on a subreddit.';box.appendChild(tip);}
-    } else if(route.kind==='sub') {
-      addLink(route.sub,'r/'+route.sub+' · Comments');
-      var pinned=pins.some(function(sub){return sub.toLowerCase()===route.sub.toLowerCase();});
-      addButton(pinned?'Unpin comments from Home':'Pin comments to Home',function(){
-        var filtered=pins.filter(function(sub){return sub.toLowerCase()!==route.sub.toLowerCase();});
-        gmSet(COMMENT_FEED_PINS,pinned?filtered:filtered.concat(route.sub));
-        syncCommentFeeds();
-      });
-    } else {
+    {
       box.rtsCommentTable=table;
       var cards=Array.from(table.children).filter(function(card){return card.matches('.thing.comment');});
       title.textContent='Sort '+cards.length+' loaded comments:';
