@@ -47,35 +47,38 @@ The summary is generated with your own key. The script does not ship with one.
 
 The key is stored with `GM_setValue` in the userscript manager on your device. It is sent only to `generativelanguage.googleapis.com`, as the `x-goog-api-key` header.
 
-`gemini-2.5-flash` is outdated and is not a preset. The default is **`gemini-3.8-flash`** (newest Flash, free tier, about 20 requests a day).
+New thread and individual feed recaps default to **`gemini-4-hydrogen`**. Home and subreddit digests default to **`gemini-helium`**. Quotas vary by project.
 
 | Model | Plan | What to expect |
 | --- | --- | --- |
-| `gemini-3.8-flash` | Free | Default. Newest Flash. About 20 requests a day. |
-| `gemini-3.5-flash-lite` | Free | Fastest. About 500 requests a day. Used automatically when 3.8 Flash is out of requests. |
-| `gemini-4-hydrogen` | Free | Smarter. About 20 requests a day. |
+| `gemini-helium` | Free tier | Home and subreddit digest default. |
+| `gemini-3.8-flash` | Free | Optional Flash preset. |
+| `gemini-3.5-flash-lite` | Free | Automatic fallback and optional primary model. |
+| `gemini-4-hydrogen` | Free | Individual recap default. |
 | `gemini-4-neon` | Paid | Needs a paid Gemini API plan. |
 | `gemini-4-carbon` | Paid | Needs a paid Gemini API plan. Strongest of the presets. |
 
 Gemini 4 and 3.8 Flash think before they answer, and the high setting is slow on a phone. The script asks 3.8 Flash, Hydrogen, and Neon for thinking level **low**, and Carbon for **medium**. Flash-Lite stays on **minimal**, the fastest level it has.
 
-If `gemini-3.8-flash` comes back rate-limited (HTTP 429 or `RESOURCE_EXHAUSTED`), that same summary is retried on `gemini-3.5-flash-lite` without changing your saved model. The card notes which model wrote it, for example `gemini-3.5-flash-lite · gemini-3.8-flash hit its daily limit`. For the rest of that browser tab, later threads skip straight to Flash-Lite. A manual refresh tries 3.8 Flash again. Other models that hit a quota, or that say they are not on the free tier, keep a one-tap **Use gemini-3.5-flash-lite** button, which does switch the saved model.
+When Helium, Hydrogen or 3.8 Flash is busy or rate-limited, the script can retry with Flash-Lite without changing the saved model.
 
 ## Settings
 
 Open the userscript menu from Lemur's extensions grid: Tampermonkey or Violentmonkey, then **Reddit Thread Summary**. The model you are using has a check mark.
 
 - **Set Gemini API key** — replace or clear the key. Clearing the field and accepting deletes it.
-- **Use gemini-3.8-flash (free, ~20/day)** — the default.
+- **Use gemini-3.8-flash (free, ~20/day)**
 - **Use gemini-3.5-flash-lite (free, ~500/day)**
-- **Use gemini-4-hydrogen (free, ~20/day)**
+- **Use gemini-helium (free tier, digest default)**
+- **Use gemini-4-hydrogen (default, free tier)**
 - **Use gemini-4-neon (paid)**
 - **Use gemini-4-carbon (paid)**
-- **Custom model id…** — paste any other model id. Type `default` to go back to `gemini-3.8-flash`.
+- **Custom model id…** — paste any other model id. Type `default` to go back to `gemini-4-hydrogen`.
 - **Feed recaps** — on by default. Turn it off to stop the boxes under feed cards.
-- **Set feed model** — defaults to `gemini-3.5-flash-lite`. Type `default` to reset.
-- **Subreddit digest** — on by default. A digest at the top of a single subreddit’s feed. It stays off home, r/popular, and r/all.
-- **Digest on custom feeds** — on by default. The same digest on your multireddits, such as `/user/you/m/ai`, `/me/m/ai`, and `/r/a+b+c`.
+- **Set feed model** — choose a feed model. Type `default` to reset.
+- **Subreddit digest** — on by default for individual subreddits. Excludes r/popular and r/all.
+- **Home feed digest** — on by default for Home.
+- **Digest on custom feeds** — on by default. A digest on your multireddits, such as `/user/you/m/ai`, `/me/m/ai`, and `/r/a+b+c`.
 - **Clear saved summaries** — forget the six-hour cache.
 - **Refresh this summary** — fetch the thread and write a new TL;DR.
 
@@ -96,19 +99,21 @@ On home (For You and Following), r/popular, r/all, a subreddit listing, and sear
 
 Recaps are not written for the whole page at once. A card is summarized only after it has stayed on screen for about a second; scrolling past cancels that. Posts with fewer than about 5 comments are skipped. Requests are queued, two JSON fetches at a time, and Gemini calls stay at about 10 per minute. A rate limit waits and retries with backoff.
 
-Feed recaps use **`gemini-3.5-flash-lite`** (about 500 free requests a day), not `gemini-3.8-flash`, so scrolling does not spend the thread model's daily quota. Change that with **Set feed model**. **Feed recaps** in the menu turns them off; they start on.
+Individual feed recaps default to **`gemini-4-hydrogen`**. Use **Set feed model** to choose a different model or **Feed recaps** to turn them off.
 
 Each box is labeled **AI recap**, follows the light or dark theme, and collapses when you tap the label. Taps on the box stay on the box and do not open the post.
 
 A recap is saved per post for six hours. Opening that thread shows the saved recap in the TL;DR panel immediately, then replaces it with the full discussion summary. A full summary saved from a thread is reused as the feed recap, so that post is not sent to Gemini twice.
 
-## Subreddit digest
+## Home and subreddit digests
 
-On a single subreddit’s feed, such as `https://www.reddit.com/r/GeminiAI/` or the same page on old Reddit, a **Subreddit digest** appears under the subreddit header and above the posts. The same box appears on a custom feed or multireddit: `/user/<name>/m/<feed>`, `/me/m/<feed>`, `old.reddit.com/user/<name>/m/<feed>`, and a combined URL such as `/r/ChatGPT+ClaudeAI`. Home, r/popular, and r/all stay excluded. **Digest on custom feeds** in the menu turns the multireddit box off; it starts on.
+On Home and individual subreddits, the digest looks for what replies add to the post. It prioritizes practical tips, corrections, disagreement and first-hand results. When a discussion has usable replies, the first **↗** on a finding opens a supporting comment. When only the post is available, a substantive post can still support a finding. There is no separate source list.
 
-New Reddit’s default sort is Best, so a feed with no sort in the URL is rounded up from `best.json`, including a private custom feed, which is requested with your logged-in session. If Best is not available, it tries Hot and then the posts already on the page. An explicit sort (`/new`, `/top?t=week`, `/rising`, `/controversial`, `/hot`) is what gets fetched. A subreddit heading looks like “What r/GeminiAI is talking about (Best)”. A custom feed heading looks like “What your AI feed is talking about (Best)”. Themes on a custom feed name the subreddit each post came from.
+The digest checks up to the last 25 eligible loaded threads, excluding ads and pinned posts. It samples up to 12 replies per thread, including follow-ups when available. **Load more posts** moves the window forward. The coverage count tracks distinct threads with linked findings. Expand the uncovered threads to see what was skipped and why.
 
-The digest is one Gemini call, using the feed model (`gemini-3.5-flash-lite` unless you changed it), with the same retry and Flash-Lite fallback as other summaries. It reads about 25 posts (title, a snippet of the post, score, comment count, flair) and a couple of top comments from the most-discussed posts. You get a short “what r/X is talking about” paragraph, 3–5 themes that link the posts, and **Actionable takeaways**. It is cached per subreddit and sort for six hours. Tap the heading to collapse it; that choice is remembered. **↻** refreshes it. **Subreddit digest** in the menu turns it off. The per-post recaps underneath stay as they are.
+Gemini drafts and reviews findings in batches. The script checks source links against the sampled evidence and retries omissions. A connection across discussions needs support from both readings. Each pass can use API quota. Results are cached for up to six hours, and unchanged discussions can be reused when the feed order changes. **↻** requests a fresh digest.
+
+The default digest model is `gemini-helium` with `gemini-3.5-flash-lite` as fallback when busy or rate-limited. An explicit feed model or **Flash-Lite only** overrides that default. The header reports which model answered. Custom feeds and search use separate digest logic.
 
 ## Infinite scroll
 
@@ -124,12 +129,16 @@ Tampermonkey and Violentmonkey check that URL on their own schedule (Tampermonke
 
 Reddit's post list and thread JSON are requested from the page itself, with the browser session, because the extension request on Android was getting a 403 even while you were logged in. If that is blocked, the script tries the extension and then old Reddit. A digest can still be written from the posts already on the screen. A 403 says it could not load that subreddit's post list, and mentions NSFW or quarantine only when the post is actually marked that way. The digest heading, refresh button, and collapse caret stay on one line.
 
-If Gemini says `gemini-3.8-flash` is busy, the script retries that model once, then switches to `gemini-3.5-flash-lite` and says which model wrote the summary. A request that never answers is cut off after 30 seconds, so a stalled retry cannot sit on “Retrying…” forever. After a 503, later thread and feed summaries use Flash-Lite for about 10 minutes. If Flash-Lite also fails, the card shows the error and **Try again**. The overall wait is capped at about three minutes and always ends as a summary or an error.
+If the fallback also fails, the recap card shows an error and offers a retry.
 
 ## Privacy
+
+Home and subreddit digests send the sampled post and reply text to Google for drafting and review. Turn off **Home feed digest** and **Subreddit digest** to disable these automatic digests.
 
 For each uncached thread or feed post the script requests that post's `.json` (title, post body, link, and a trimmed set of high-score comments and replies) and sends that text to Google's Gemini API. Reddit cookies are included on the thread request so a post you can already see while logged in (NSFW, quarantined) can be summarized. The API key and cached summaries stay in the userscript manager's storage.
 
 ## Files
+
+- `digest.test.cjs` — run `node digest.test.cjs` from the repository root to test digest selection, citations, retries and cache behavior.
 
 - `reddit-thread-summary.user.js` — the whole script. No build step.
