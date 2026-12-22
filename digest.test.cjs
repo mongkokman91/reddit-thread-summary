@@ -59,12 +59,14 @@ assert.equal(body.generationConfig.responseMimeType,'application/json');
 assert.equal(t.geminiRequestBody({},'model',true,false,'recap','data').generationConfig.responseSchema,undefined);
 async function verifyCloudRoutes(make){
   function check(ok,why){if(!ok)throw Error(why);}
-  const first='gemma-4-31b-it',second='gemma-4-26b-a4b-it',lite='gemini-3.5-flash-lite';
-  async function attempt({ask=false,mode={},success=first,minute=false}={}){
+  const extra='gemini-3.1-flash-lite',first='gemma-4-31b-it',second='gemma-4-26b-a4b-it',lite='gemini-3.5-flash-lite';
+  async function attempt({ask=false,mode={},success=first,minute=false,fault=false}={}){
     const calls=[];
     const t=make(mode,o=>{
       const model=o.url.split('/').pop().split(':')[0];
       calls.push(model);
+      if(fault&&model===first)return o.onload({status:503,responseText:'Service unavailable'});
+      if(fault&&model===second)return o.ontimeout();
       const ok=model===success;
       o.onload({status:ok?200:429,responseText:JSON.stringify(ok?{candidates:[{content:{parts:[{text:'test recap'}]}}]}:
         {error:{status:'RESOURCE_EXHAUSTED',message:minute&&model.startsWith('gemma')?'requests per minute':'daily quota'}})});
@@ -75,11 +77,28 @@ async function verifyCloudRoutes(make){
     }catch(e){return {error:e.message,calls,t};}
   }
   const ask=await attempt({ask:true});
-  check(ask.result?.model===first&&ask.calls.join()=== [lite,first].join(),'Ask bypassed Gemma');
+  check(ask.result?.model===first&&ask.calls.join()=== [lite,extra,first].join(),'Ask bypassed Gemma');
   const thread=await attempt({success:second});
-  check(thread.result?.model===second&&thread.calls.join()===['gemini-4-hydrogen',lite,first,second].join(),'thread order');
+  check(thread.result?.model===second&&thread.calls.join()===['gemini-4-hydrogen',lite,extra,first,second].join(),'thread order');
   const limited=await attempt({minute:true,success:''});
-  check(/31B rate limit/.test(limited.error)&&/26B rate limit/.test(limited.error)&&!/daily/.test(limited.error),'stale daily error');
+  check(/31B rate limit/.test(limited.error)&&/26B rate limit/.test(limited.error)&&!/Gemini reached its daily/.test(limited.error),'stale daily error');
+  const cards=Array.from({length:25},(_,i)=>({title:'Test',thread:i,rows:Array.from({length:12},()=>({text:'x'.repeat(680)}))}));
+  const seen=[];
+  while(seen.length<cards.length){
+    const part=thread.t.discussionBatch(cards,seen.length,10);
+    check(part.length>0 && part.length<=2,'oversized batch');
+    seen.push(...part);
+  }
+  check(seen.length===25&&seen.every((c,i)=>c===cards[i]),'batch skipped or repeated a thread');
+  const hot=await attempt({success:extra});
+  check(hot.result?.model===extra && hot.calls.length===3,'3.1 recovery');
+  const legacy={['rts.modelCooldown.'+first]:{reason:'overload',until:Date.now()+580000}};
+  const down=await attempt({success:'',fault:true,mode:legacy});
+  check(down.calls.length===5 && /HTTP 503/.test(down.error)&&/timed out/.test(down.error),'wrong cause or duplicated retries');
+  for(const id of [first,second]){
+    const remaining=down.t.modelCooldown(id).until-Date.now();
+    check(remaining>0&&remaining<=15000,'legacy 10-minute pause');
+  }
   const pinned=await attempt({mode:{'rts.quickModelMode':'lite'}});
   check(pinned.calls.join()===lite&&/Flash-Lite only/.test(pinned.error),'explicit Lite');
   const auto=await attempt({ask:true,mode:{'rts.quickModelMode':'auto','rts.feedModel':lite}});
@@ -201,7 +220,7 @@ async function verifyCloudRoutes(make){
  assert.match(fallback.status,/daily quota/);
  assert.equal(fallback.content.children.length,0);
  assert.match((await runNative()).status,/daily quota/);
- assert.equal(requests.length,8);
+ assert.equal(requests.length,9);
  assert.match(requests.at(-2).url,/gemma-4-31b-it/);
  assert.match(requests.at(-1).url,/gemma-4-26b-a4b-it/);
  for(const k of ['GM_getValue','GM_setValue','GM_deleteValue','GM_xmlhttpRequest'])delete ctx[k];
