@@ -110,7 +110,113 @@ async function verifyCloudRoutes(make){
   thread.t.setRecapWriter(box,'');
   check(button.textContent==='Auto','stale writer during load');
 }
+async function verifyThreadLimit(){
+  const url='https://www.reddit.com/r/demo/comments/abc123/example/';
+  let now=Date.now(), reads=0, retries=0, status=429, header='83', generated=[], store=new Map();
+  class Clock extends Date { static now(){return now;} }
+  const el=attrs=>({isConnected:true,getAttribute:k=>attrs[k]??null,hasAttribute:k=>k in attrs,
+    closest:()=>null,querySelector:()=>null,getClientRects:()=>[{}]});
+  const post=el({'subreddit-id':'t5_demo','subreddit-name':'demo','post-title':'Modem rental',author:'original','comment-count':'15'});
+  const flags={subreddittype:'public'}, community=el(flags);
+  function card(id,body,attrs={},hidden=false){
+    const c=el({thingid:'t1_'+id,postid:'t3_abc123',author:'someone',score:'12',depth:'0',
+      permalink:'/r/demo/comments/abc123/comment/'+id+'/',...attrs});
+    const b={...el({}),innerText:body,closest:s=>s==='shreddit-comment'?c:hidden?{}:null};
+    c.querySelector=s=>s==='[slot="comment"]'?b:null;
+    return c;
+  }
+  const good=[card('a1','Return the rented modem at the store.'),
+    card('a2','Keep the return receipt to dispute later charges.',{parentid:'t1_a1',depth:'1',author:'original'})];
+  let cards=[...good,card('a2','duplicate'),card('z1','wrong post',{postid:'t3_other'}),
+    card('z2','different thread',{permalink:'/r/demo/comments/other/comment/z2/'}),
+    card('z3','hidden',{},true),card('z4','[deleted]'),card('z5','bot',{author:'AutoModerator'}),
+    card('z6','orphan',{depth:'1',parentid:'t1_z4'})];
+  const tree={querySelectorAll:s=>s==='shreddit-comment'?cards:[]};
+  const selectors={'shreddit-post':post,'shreddit-post[id="t3_abc123"]':post,
+    'protected-community-modal[subreddit-id="t5_demo"]':community,'shreddit-comment-tree[post-id="t3_abc123"]':tree};
+  let hydrate;
+  function client(){
+    const scope={__RTS_TEST__:true,URL,Date:Clock,location:new URL(url),document:{querySelector:s=>selectors[s]||null},
+      setTimeout:(fn,ms)=>{if(ms===300){hydrate?.();fn();return 0;}return setTimeout(fn,ms)},clearTimeout,
+      GM_getValue:(k,d)=>store.get(k)??d,GM_setValue:(k,v)=>store.set(k,v),GM_deleteValue:k=>store.delete(k),
+      fetch:async()=>{reads++;return {status,headers:{get:k=>k==='Retry-After'?header:null},text:async()=>'blocked'}},
+      GM_xmlhttpRequest:o=>{
+        if(o.method==='GET'){retries++;return o.onload({status,responseText:'blocked'})}
+        generated.push(o.data);
+        const ok=o.url.includes('gemma-4-31b-it');
+        o.onload({status:ok?200:429,responseText:JSON.stringify(ok?{candidates:[{content:{parts:[{text:'Keep the return receipt. [C2]'}]}}]}:
+          {error:{status:'RESOURCE_EXHAUSTED',message:'daily quota'}})});
+      }};
+    vm.runInNewContext(source.slice(0,source.indexOf('\n})();',source.indexOf('globalThis.__RTS__ ='))+6)
+      .replace('globalThis.__RTS__ = {','globalThis.__RTS__ = {fetchThread,readRenderedThread,latePageRead,readQuestionPosts,'),scope);
+    return scope.__RTS__;
+  }
+  const api=client(), current=()=>true, read=()=>api.fetchThread(url,false,current);
+  const thread=await read();
+  assert.equal(thread.fromPage,true);
+  assert.equal(thread.sampledComments,2);
+  assert.equal(thread.commentCount,15);
+  assert.equal(thread.commentRefs[1].parent,thread.commentRefs[0].href);
+  assert.equal(thread.commentRefs[1].op,true);
+  assert.match(thread.commentRefs[1].href,/\/abc123\/_\/a2\/$/);
+  assert.match(thread.sourceNote,/Loaded comments only/);
+  assert.equal(store.get('rts.redditReadAfter'),now+83000);
+  const result=await api.callGemini(thread,'mock',api.getModel(),null,false,undefined,false,undefined,current);
+  assert.equal(result.model,'gemma-4-31b-it');
+  assert.match(generated.at(-1),/Keep the return receipt/);
+  assert.doesNotMatch(generated.at(-1),/duplicate|wrong post|different thread|orphan/);
+  assert.equal((await client().fetchThread(url,false,current)).sampledComments,2);
+  await assert.rejects(api.fetchThread(url,true,current),e=>e.status===429);
+  await assert.rejects(api.fetchThread(url,false,()=>false),e=>e.type==='abort');
+  assert.equal(api.readRenderedThread(url.replace('abc123','other')),null);
+  flags.subreddittype='private';
+  await assert.rejects(read(),e=>e.status===429&&/83s/.test(e.message));
+  flags.subreddittype='public';
+  flags.quarantined='true';
+  assert.equal(api.readRenderedThread(url),null);
+  delete flags.quarantined;
+  cards=good.slice(0,1);
+  await assert.rejects(read(),e=>e.status===429);
+  now+=2000;
+  assert.equal(api.latePageRead('abc123'),null);
+  cards=good;
+  now+=2000;
+  assert.equal(api.latePageRead('other'),null);
+  assert.equal(api.latePageRead('abc123').sampledComments,2);
+  assert.equal(api.latePageRead('abc123'),null);
+  await api.readQuestionPosts([{id:'abc123',permalink:url}],current);
+  cards=[];
+  hydrate=()=>{cards=good};
+  assert.equal((await read()).sampledComments,2);
+  assert.equal(reads,1);
+  assert.equal(retries,0);
+  const classicPost=el({'data-subreddit-fullname':'t5_demo','data-subreddit-type':'public','data-subreddit':'demo'});
+  classicPost.querySelector=s=>s==='a.title'?{innerText:'Modem rental'}:null;
+  const classicRows=good.map((c,i)=>{
+    const item=el({'data-fullname':c.getAttribute('thingid'),'data-subreddit-fullname':'t5_demo',
+      'data-subreddit-type':'public','data-author':'person','data-permalink':'/r/demo/comments/abc123/example/a'+(i+1)+'/'});
+    item.querySelector=()=>({...el({}),innerText:'Return the modem at the store '+i,closest:s=>s==='.thing.comment'?item:null});
+    return item;
+  });
+  delete selectors['shreddit-post[id="t3_abc123"]'];
+  selectors['.thing.link[data-fullname="t3_abc123"]']=classicPost;
+  selectors['.commentarea']={querySelectorAll:()=>classicRows};
+  assert.equal(api.readRenderedThread(url).sampledComments,2);
+  selectors['shreddit-post[id="t3_abc123"]']=post;
+  now+=84000;
+  header=new Date(now+97000).toUTCString();
+  await read();
+  assert.equal(reads,2);
+  assert.equal(store.get('rts.redditReadAfter'),Date.parse(header));
+  now+=98000;
+  status=403;
+  await assert.rejects(read(),e=>e.status===403);
+  assert.equal(reads,3);
+  console.log('PASS: Reddit 429 to public loaded replies to Gemma after Gemini quota, nested links, privacy, hydration, cancellation and cross-tab backoff');
+}
+
 (async()=>{
+ await verifyThreadLimit();
  await verifyCloudRoutes((mode,mock)=>{
    const sandbox={__RTS_TEST__:true,URL,setTimeout,clearTimeout,GM_getValue:(k,d)=>mode[k]??d,GM_setValue:(k,v)=>mode[k]=v,GM_xmlhttpRequest:mock};
    vm.runInNewContext(source.slice(0,source.indexOf('\n})();',source.indexOf('globalThis.__RTS__ ='))+6).replace('globalThis.__RTS__ = {','globalThis.__RTS__ = {setRecapWriter,'),sandbox);
