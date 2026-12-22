@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Reddit Thread Summary
 // @namespace    https://github.com/mongkokman91/reddit-thread-summary
-// @version      1.1.96
+// @version      1.1.97
 // @description  AI TL;DR at the top of a Reddit thread, plus a short AI recap under posts in feeds.
 // @author       mongkokman91
 // @license      MIT
@@ -1507,7 +1507,8 @@
     } else if (status === 404) {
       err.message = "Couldn't find " + target + ".";
     } else if (status === 429) {
-      err.message = "Reddit is rate-limiting " + target + ". Wait a minute, then try again.";
+      var wait = Math.ceil((redditReadAfter() - Date.now()) / 1000);
+      err.message = 'Reddit is rate-limiting ' + target + '. Try again in ' + (wait > 0 ? wait : 60) + 's.';
     } else if (status) {
       err.message = "Couldn't load " + target + " (HTTP " + status + ").";
     }
@@ -1606,6 +1607,18 @@
   // Page fetch sends the logged-in cookies. GM_xmlhttpRequest on Android often
   // does not, and Reddit answers 403. Same URL via GM, then old.reddit.com.
   var recapRedditRetryAt = 0;
+  function redditReadAfter() {
+    var saved = Number(gmGet('rts.redditReadAfter', 0));
+    if (Number.isFinite(saved)) recapRedditRetryAt = Math.max(recapRedditRetryAt, saved);
+    return recapRedditRetryAt;
+  }
+
+  function pauseRedditReads(headers) {
+    var ms = quotaRetryMs([], headers) || 60000;
+    recapRedditRetryAt = Math.max(redditReadAfter(), Date.now() + Math.max(1000, ms));
+    try { gmSet('rts.redditReadAfter', recapRedditRetryAt); } catch (_) { /* tab still backs off */ }
+    return recapRedditRetryAt;
+  }
 
   function assertRunCurrent(isCurrent) {
     if (!isCurrent || isCurrent()) return;
@@ -1615,7 +1628,6 @@
   }
 
   async function fetchRedditJson(path, kind, meta, isCurrent) {
-    if (kind === 'feed' && Date.now() < recapRedditRetryAt) throw redditHttpError(429, kind, meta);
     var origin = pageOrigin();
     var same = origin + path;
     var attempts = [
@@ -1627,6 +1639,7 @@
     var last = null;
     for (var i = 0; i < attempts.length; i++) {
       assertRunCurrent(isCurrent);
+      if (Date.now() < redditReadAfter()) throw redditHttpError(429, kind, meta);
       var attempt = attempts[i];
       if (seen[attempt.via + attempt.url]) continue;
       seen[attempt.via + attempt.url] = true;
@@ -1647,12 +1660,8 @@
         }
         assertRunCurrent(isCurrent);
         if (res.status === 200 && looksLikeJson(res.responseText)) return parseJsonBody(res, kind, meta);
-        if (res.status === 429 && kind === 'feed') {
-          var retryHeader = /(?:^|\r?\n)retry-after\s*:\s*([^\r\n]+)/i.exec(res.responseHeaders || '');
-          var value = retryHeader ? retryHeader[1].trim() : '';
-          var delayMs = /^\d+$/.test(value) ? Number(value) * 1000 : Date.parse(value) - Date.now();
-          recapRedditRetryAt = Math.max(recapRedditRetryAt, Date.now() +
-            (Number.isFinite(delayMs) && delayMs > 0 ? Math.max(1000, delayMs) : 60000));
+        if (res.status === 429) {
+          pauseRedditReads(res.responseHeaders);
           last = redditHttpError(429, kind, meta);
           break;
         }
@@ -1671,14 +1680,128 @@
     throw last || redditHttpError(0, kind, meta);
   }
 
+  // On a Reddit 429, use only the active, positively public discussion.
+  // Rebuild the usual listing so ranking, limits and citations stay identical.
+  function readRenderedThread(href) {
+    if (typeof document === 'undefined' || typeof location === 'undefined') return null;
+    var id = threadIdFromUrl(href), page = new URL(location.href);
+    var route = /^\/r\/([a-z0-9_]{2,21})\/comments\/([a-z0-9]+)(?:\/|$)/i.exec(page.pathname);
+    if (!id || !route || threadIdFromUrl(page.href) !== id || route[2].toLowerCase() !== id ||
+        page.protocol !== 'https:' || threadLooksGated() ||
+        document.querySelector('.quarantine-optin, .private-subreddit, .interstitial-subreddit, shreddit-subreddit-gate, [data-testid="subreddit-gate"]')) return null;
+    var sub = route[1], fullname = 't3_' + id;
+    var post = document.querySelector('shreddit-post[id="' + fullname + '"]');
+    var classic = !post;
+    if (classic) post = document.querySelector('.thing.link[data-fullname="' + fullname + '"]');
+    if (!post || !post.isConnected || post.closest('[hidden], [aria-hidden="true"], .nsfw, .over18, .quarantined')) return null;
+    function gated(el) {
+      return ['nsfw','over18','over-18','quarantine','quarantined','data-nsfw','data-over18','data-quarantine'].some(function(key) {
+        return el.hasAttribute(key) && !/^(false|0)$/i.test(el.getAttribute(key));
+      });
+    }
+    var sid = post.getAttribute(classic ? 'data-subreddit-fullname' : 'subreddit-id');
+    var name = post.getAttribute(classic ? 'data-subreddit' : 'subreddit-name');
+    if (gated(post) || !/^t5_[a-z0-9]+$/i.test(sid) || name?.toLowerCase() !== sub.toLowerCase()) return null;
+    var tree, title, author, total, text;
+    if (classic) {
+      if (post.getAttribute('data-subreddit-type') !== 'public') return null;
+      tree = document.querySelector('.commentarea');
+      title = post.querySelector('a.title')?.innerText;
+      author = post.getAttribute('data-author');
+      total = post.getAttribute('data-comments-count');
+      text = post.querySelector('.usertext-body .md');
+    } else {
+      var community = document.querySelector('protected-community-modal[subreddit-id="' + sid + '"]');
+      if (!community || community.getAttribute('subreddittype') !== 'public' || gated(community)) return null;
+      tree = document.querySelector('shreddit-comment-tree[post-id="' + fullname + '"]');
+      title = post.getAttribute('post-title');
+      author = post.getAttribute('author');
+      total = post.getAttribute('comment-count');
+      text = post.querySelector('[slot="text-body"]');
+    }
+    if (!tree || !title) return null;
+    function readable(el) {
+      return el && el.isConnected && el.getClientRects().length &&
+        !el.closest('details:not([open]), [hidden], [aria-hidden="true"], [collapsed], .collapsed, .removed, .deleted, .spam, .over18, .nsfw') &&
+        (!el.checkVisibility || el.checkVisibility({visibilityProperty:true,opacityProperty:true}));
+    }
+    var nodes = new Map(), roots = [];
+    var selector = classic ? '.thing.comment' : 'shreddit-comment';
+    for (var card of tree.querySelectorAll(selector)) {
+      if (nodes.size >= 100) break;
+      var key = card.getAttribute(classic ? 'data-fullname' : 'thingid');
+      if (!/^t1_[a-z0-9]{2,21}$/i.test(key) || nodes.has(key) || gated(card)) continue;
+      if (classic) {
+        if (card.getAttribute('data-subreddit-type') !== 'public' ||
+            card.getAttribute('data-subreddit-fullname') !== sid) continue;
+      } else if (card.getAttribute('postid') !== fullname) continue;
+      var path = card.getAttribute(classic ? 'data-permalink' : 'permalink');
+      var link = /^\/r\/([a-z0-9_]+)\/comments\/([a-z0-9]+)\/[^/]+\/(?:comment\/)?([a-z0-9]+)\/?$/i.exec(path);
+      if (!link || link[1].toLowerCase() !== sub.toLowerCase() || link[2].toLowerCase() !== id || link[3] !== key.slice(3)) continue;
+      var body = card.querySelector(classic ? ':scope > .entry .usertext-body .md' : '[slot="comment"]');
+      if (!readable(body) || body.closest(selector) !== card) continue;
+      var parent = classic ? card.parentElement?.closest(selector)?.getAttribute('data-fullname') : card.getAttribute('parentid');
+      if (!parent && !classic && Number(card.getAttribute('depth')) > 0) continue;
+      var row = {id:key.slice(3), link_id:fullname, parent_id:parent || fullname,
+        author:card.getAttribute(classic ? 'data-author' : 'author'),
+        score:Number(card.getAttribute(classic ? 'data-score' : 'score')) || 0,
+        body:oneLine(body.innerText || '', LIMITS.commentChars), replies:{data:{children:[]}}};
+      nodes.set(key,{kind:'t1',data:row});
+    }
+    nodes.forEach(function(node) {
+      var parent = node.data.parent_id;
+      if (parent === fullname) roots.push(node);
+      else if (nodes.has(parent)) nodes.get(parent).data.replies.data.children.push(node);
+    });
+    var data = {id:id, subreddit:sub, title:title, author:author, num_comments:Number(total) || nodes.size,
+      is_self:!!text, selftext:readable(text) ? text.innerText : ''};
+    var thread = parseThread([{data:{children:[{kind:'t3',data:data}]}},{data:{children:roots}}]);
+    if (thread.sampledComments < MIN_DISCUSSION_COMMENTS) return null;
+    thread.fromPage = true;
+    thread.sourceNote = 'Loaded comments only · Reddit limited requests';
+    return thread;
+  }
+
+  // Reddit can mount the discussion after the recap panel. Let the existing
+  // page watcher resume once, only if matching public replies actually appear.
+  var pendingPageRead = null;
+  function latePageRead(postId) {
+    var pending = pendingPageRead;
+    if (!pending || pending.id !== postId || pending.next > Date.now()) return null;
+    if (pending.until <= Date.now()) { pendingPageRead = null; return null; }
+    pending.next = Date.now() + 1500;
+    var thread = readRenderedThread(location.href);
+    if (thread) pendingPageRead = null;
+    return thread;
+  }
+
+  async function loadedAfterLimit(href, isCurrent, err) {
+    for (var attempt = 0; attempt <= 10; attempt++) {
+      assertRunCurrent(isCurrent);
+      if (typeof location === 'undefined' || threadIdFromUrl(location.href) !== threadIdFromUrl(href)) break;
+      var thread = readRenderedThread(href);
+      if (thread) return thread;
+      if (attempt < 10) await delay(300);
+    }
+    if (isCurrent && isCurrent()) pendingPageRead = {id:threadIdFromUrl(href), next:Date.now()+1500, until:Date.now()+90000};
+    err.message = 'Reddit limited requests. Load at least two readable public comments and tap Try again, or retry the full thread in ' +
+      Math.max(1, Math.ceil((redditReadAfter() - Date.now()) / 1000)) + 's.';
+    throw err;
+  }
+
   async function fetchThread(href, feed, isCurrent) {
     var urls = threadJsonUrls(href);
     if (!urls.length) throw redditHttpError(0, feed ? 'feed' : 'thread');
     var id=threadIdFromUrl(href);
-    var json=feed && id ? await sharedDiscussion(id,function(){
-      return fetchRedditJson(pathFromRedditUrl(urls[0]),'feed',null,isCurrent);
-    }) : await fetchRedditJson(pathFromRedditUrl(urls[0]),feed?'feed':'thread',null,isCurrent);
-    return parseThread(json);
+    try {
+      var json=feed && id ? await sharedDiscussion(id,function(){
+        return fetchRedditJson(pathFromRedditUrl(urls[0]),'feed',null,isCurrent);
+      }) : await fetchRedditJson(pathFromRedditUrl(urls[0]),feed?'feed':'thread',null,isCurrent);
+      return parseThread(json);
+    } catch (err) {
+      if (feed || err?.type !== 'reddit' || err.status !== 429) throw err;
+      return loadedAfterLimit(href, isCurrent, err);
+    }
   }
 
   // A crosspost with no discussion of its own still points at the original
@@ -2515,7 +2638,7 @@
   function buildPanel() {
     var panel = document.createElement('section');
     panel.id = 'rts-panel';
-    panel.dataset.rtsVersion = '1.1.96';
+    panel.dataset.rtsVersion = '1.1.97';
     panel.setAttribute('role', 'region');
     panel.setAttribute('aria-label', 'AI TL;DR of the discussion');
     panel.addEventListener('click', function (event) {
@@ -2800,9 +2923,16 @@
   async function runSummary(postId, opts) {
     opts = opts || {};
     var panel = getPanel();
-    if (!opts.force && panel.dataset.postId === postId &&
-        (panel.dataset.state === 'ready' || panel.dataset.state === 'error' ||
-          (panel.dataset.state === 'loading' && activeThreadRun && activeThreadRun === runToken))) return;
+    var loaded = null;
+    if (!opts.force && panel.dataset.postId === postId) {
+      if (panel.dataset.state === 'ready' ||
+          (panel.dataset.state === 'loading' && activeThreadRun && activeThreadRun === runToken)) return;
+      if (panel.dataset.state === 'error') {
+        loaded = latePageRead(postId);
+        if (!loaded) return;
+      }
+    }
+    pendingPageRead = null;
     var my = ++runToken;
     abortLive();
     activeThreadRun = my;
@@ -2866,7 +2996,7 @@
         return alive && my === runToken && panel.dataset.state !== 'error' && panel.dataset.postId === postId &&
           threadIdFromUrl(location.href) === postId;
       }
-      var thread = await fetchThread(location.href, false, stillRunning);
+      var thread = loaded || await fetchThread(location.href, false, stillRunning);
       if (!stillRunning()) return;
       thread = await useOriginalThread(thread, false, stillRunning);
       if (!stillRunning()) return;
@@ -2914,8 +3044,9 @@
         fallbackReason: generated.fallbackReason || '',
         sourceNote: thread.sourceNote || ''
       };
-      writeCache(postId, model, rec);
-      var compact = compactForFeed(markdown);
+      // A page sample must never displace a full thread or feed recap.
+      if (!thread.fromPage) writeCache(postId, model, rec);
+      var compact = thread.fromPage ? '' : compactForFeed(markdown);
       if (compact) {
         writeFeedCache(postId, {
           markdown: compact,
@@ -3321,7 +3452,7 @@
     box.className = 'rts-feed';
     box.id = 'rts-feed-' + postId;
     box.dataset.postId = postId;
-    box.dataset.rtsVersion = '1.1.96';
+    box.dataset.rtsVersion = '1.1.97';
     box.setAttribute('data-collapsed', 'false');
     var toggle = document.createElement('button');
     toggle.type = 'button';
@@ -3531,7 +3662,7 @@
     }
     feedQueued[postId] = item;
     feedQueue.unshift(item);
-    showFeedLoading(box, Date.now() < recapRedditRetryAt ?
+    showFeedLoading(box, Date.now() < redditReadAfter() ?
       'Retry queued. Waiting for Reddit’s rate limit…' : 'Reading comments…');
     pumpFeed();
   }
@@ -3663,7 +3794,7 @@
 
   function pumpFeed() {
     if (!feedEnabled() || !feedQueue.length) return;
-    var wait = recapRedditRetryAt - Date.now();
+    var wait = redditReadAfter() - Date.now();
     if (wait > 0) {
       scheduleFeedPump(wait);
       return;
@@ -4780,11 +4911,11 @@
             nextReplyRead=start+650;
             if(start>Date.now())await delay(start-Date.now());
             if(!stillCurrent() || report.stopped || Date.now()>=deadline)throw redditHttpError(408,'feed');
-            if(Date.now()<Math.max(homeReplyReadAfter,recapRedditRetryAt))throw redditHttpError(429,'feed');
+            if(Date.now()<Math.max(homeReplyReadAfter,redditReadAfter()))throw redditHttpError(429,'feed');
             var res=await pageFetch(url,Math.max(1,Math.min(8500,deadline-Date.now())));
             if(res.status===429){
               homeReplyReadAfter=Date.now()+homeReplyDelay(res.responseHeaders,Date.now());
-              recapRedditRetryAt=Math.max(recapRedditRetryAt,homeReplyReadAfter);
+              pauseRedditReads(res.responseHeaders);
             }
             if(res.status!==200 || !looksLikeJson(res.responseText))throw redditHttpError(res.status,'feed');
             return parseJsonBody(res,'digest',{});
@@ -4911,7 +5042,9 @@
         var href = new URL(post.permalink, pageOrigin());
         var urls = HOSTS[href.hostname] ? threadJsonUrls(href.href) : [];
         if (!urls.length || threadIdFromUrl(href.href) !== post.id) return;
+        if (Date.now() < redditReadAfter()) { stopped = true; return; }
         var res = await pageFetch(pageOrigin() + pathFromRedditUrl(urls[0]));
+        if (res.status === 429) pauseRedditReads(res.responseHeaders);
         if (res.status === 401 || res.status === 403 || res.status === 429) stopped = true;
         if (res.status !== 200 || !looksLikeJson(res.responseText) || !stillCurrent()) return;
         var payload = parseJsonBody(res, 'digest', {});
@@ -5544,7 +5677,7 @@
     var checkedView=Array.isArray(rec.checkedStories);
     if(summary && checkedView)renderCheckedDigest(summary,rec);
     else if(summary)summary.innerHTML=renderMarkdown(singleRecapList(homeView ? repairHomeDigestLabels(rec.markdown) : (rec.markdown || '')));
-    box.dataset.rtsVersion='1.1.96';
+    box.dataset.rtsVersion='1.1.97';
     var visibleThreads=checkedView && summary?new Set(Array.from(summary.querySelectorAll('a[href]'),function(a){return threadIdFromUrl(a.href);}).filter(Boolean)).size:0;
     var title = box.querySelector('.rts-title');
     if (title && homeView) {
