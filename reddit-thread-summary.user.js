@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Reddit Thread Summary
 // @namespace    https://github.com/mongkokman91/reddit-thread-summary
-// @version      1.1.95
+// @version      1.1.96
 // @description  AI TL;DR at the top of a Reddit thread, plus a short AI recap under posts in feeds.
 // @author       mongkokman91
 // @license      MIT
@@ -54,7 +54,9 @@
 
   // Hydrogen is first choice for new recaps; Flash-Lite is the sole fallback.
   var DEFAULT_MODEL = 'gemini-4-hydrogen';
-  var CLOUD_RESERVES = ['gemma-4-31b-it','gemma-4-26b-a4b-it'];
+  var LITE_BACKUP = 'gemini-3.1-flash-lite';
+  var GEMMA_MODELS = ['gemma-4-31b-it','gemma-4-26b-a4b-it'];
+  var CLOUD_RESERVES = [LITE_BACKUP,...GEMMA_MODELS];
   var DIGEST_MODEL = 'gemini-helium';
   var FALLBACK_MODEL = 'gemini-3.5-flash-lite';
   var KEY_MODEL_COOLDOWN = 'rts.modelCooldown.';
@@ -88,7 +90,7 @@
   var FEED_MIN_COMMENTS = 1;
   var MIN_DISCUSSION_COMMENTS = 2;
   var SUMMARY_TIMEOUT_MS = 180000;
-  var THREAD_DEADLINE_MS = 60000;
+  var THREAD_DEADLINE_MS = 105000;
   var THREAD_READ_TIMEOUT_MS = 9000;
   var THREAD_MODEL_TIMEOUT_MS = 15000;
   var REQUEST_TIMEOUT_MS = 30000;
@@ -907,10 +909,14 @@
 
   function geminiRequestBody(thread, model, useSystem, useThinking, systemText, userOverride, useSchema) {
     var system = systemText || SYSTEM_PROMPT;
+    if(CLOUD_RESERVES.includes(model))system="Report each result as one person’s experience. Preserve the difference between inability and refusal. Do not infer safety, intent or compatibility from anecdotes. Never turn a single report into a rule. Keep amounts and conditions tied to the person who reported them. "+system;
     var userText = userOverride || buildPrompt(thread);
     if (!useSystem) userText = system + '\n\n----\n\n' + userText;
     var generationConfig = { maxOutputTokens: 8192 };
-    if(thread.briefSchema && CLOUD_RESERVES.includes(model)){
+    if(GEMMA_MODELS.includes(model)){
+      generationConfig.maxOutputTokens=thread.briefSchema||userOverride?4096:2048;
+    }
+    if(thread.briefSchema && GEMMA_MODELS.includes(model)){
       userText='Return only JSON matching this schema: '+JSON.stringify(thread.briefSchema)+'\n'+userText;
     } else if(thread.briefSchema){
       generationConfig.responseMimeType='application/json';
@@ -1700,8 +1706,11 @@
   }
 
   async function generateWithModel(thread, key, model, systemText, feed, userOverride, isCurrent) {
-    var gemma = CLOUD_RESERVES.includes(model);
-    var useThinking = !gemma;
+    if(model===FALLBACK_MODEL && Number(gmGet('rts.nativeDaily.'+model,0))>Date.now()){
+      throw Object.assign(Error('Flash-Lite 3.5 reached its daily request limit.'),{type:'quota',fallbackReason:'daily'});
+    }
+    var gemma = GEMMA_MODELS.includes(model);
+    var useThinking = true;
     var useSystem = !gemma, useSchema=!gemma;
     for (var attempt = 0; attempt < (thread.briefSchema?3:2); attempt++) {
       assertRunCurrent(isCurrent);
@@ -1714,7 +1723,7 @@
           'x-goog-api-key': key
         },
         data: JSON.stringify(geminiRequestBody(thread, model, useSystem, useThinking, systemText, userOverride, useSchema)),
-          timeout: isCurrent && !thread.briefSchema ? THREAD_MODEL_TIMEOUT_MS : REQUEST_TIMEOUT_MS,
+          timeout: gemma ? REQUEST_TIMEOUT_MS : isCurrent && !thread.briefSchema ? THREAD_MODEL_TIMEOUT_MS : REQUEST_TIMEOUT_MS,
           feed: !!feed,
           gemini: true
       });
@@ -1752,9 +1761,11 @@
       }
       var failed = new Error(classified.message);
       failed.type = classified.type;
+      failed.status = res.status;
       failed.autoRetry = !!classified.autoRetry;
       failed.fallbackReason = classified.reason || '';
-      failed.retryMs = classified.retryMs || 0;
+      if(model===FALLBACK_MODEL && classified.reason==='daily')gmSet('rts.nativeDaily.'+model,nextPacificQuotaReset(Date.now()));
+      failed.retryMs = classified.retryMs || (classified.overloaded ? quotaRetryMs(null,res.responseHeaders) : 0);
       failed.overloaded = !!classified.overloaded;
       throw failed;
     }
@@ -1788,6 +1799,8 @@
     var local = modelCooldowns[model];
     var stored = gmGet(KEY_MODEL_COOLDOWN + model, null);
     var record = stored && (!local || stored.until >= local.until) ? stored : local;
+    // Ignore only legacy generic reserve outages. Preserve all real quota deadlines.
+    if(CLOUD_RESERVES.includes(model) && record?.reason==='overload' && !record.transientV2)return null;
     return record && isFinite(record.until) && record.until > Date.now() ? record : null;
   }
 
@@ -1797,10 +1810,13 @@
     var wait = reason === 'unavailable' ? 30 * 60 * 1000 :
       reason === 'overload' ? OVERLOAD_COOLDOWN_MS :
       Math.max(60000, Math.min(24 * 60 * 60 * 1000, retryMs || 0));
+    const transient=CLOUD_RESERVES.includes(model) && ['timeout','network','empty','overload','service','invalid'].includes(reason);
+    if(transient)wait=Math.max(15000,retryMs||0);
     var until = reason === 'daily' ? nextPacificQuotaReset(now) : now + wait;
     var existing = modelCooldown(model);
     if (existing && existing.until >= until) return;
     var record = { reason: reason, until: until };
+    if(transient)record.transientV2=true;
     modelCooldowns[model] = record;
     gmSet(KEY_MODEL_COOLDOWN + model, record);
   }
@@ -1824,6 +1840,19 @@
     return !!(err && (err.overloaded || (err.gemini && (err.type === 'timeout' || err.type === 'network'))));
   }
 
+  function reserveFailure(err){
+    if(err.fallbackReason)return err.fallbackReason;
+    if(['timeout','network','empty'].includes(err.type))return err.type;
+    if(err.status===503)return 'service';
+    if(err.status>=500 || isOverloadError(err))return 'overload';
+    return 'invalid';
+  }
+
+  function canTryNext(model,err){
+    return CLOUD_RESERVES.includes(model) && (['empty','timeout','network'].includes(err.type) ||
+      err.status>=500 || err.status===408 || err.type==='thinking' || err.type==='system' || err.type==='gemini' && !err.status);
+  }
+
   // Retry a busy model once. A timeout or a second failure is final for this
   // model so the caller can switch to flash-lite without waiting on a hung socket.
   async function generateOnceOrRetryOverload(thread, key, model, systemText, feed, onStatus, userOverride, isCurrent) {
@@ -1831,7 +1860,7 @@
       return await generateWithModel(thread, key, model, systemText, feed, userOverride, isCurrent);
     } catch (err) {
       assertRunCurrent(isCurrent);
-      if (!isOverloadError(err) || (isCurrent && (err.type === 'timeout' || err.type === 'network'))) throw err;
+      if (CLOUD_RESERVES.includes(model) || !isOverloadError(err) || (isCurrent && (err.type === 'timeout' || err.type === 'network'))) throw err;
       if (onStatus) onStatus(model + ' is busy. Retrying…');
       await delay(OVERLOAD_RETRY_MS);
       try {
@@ -2072,7 +2101,7 @@
       const failures=[];
       function record(reserve,paused){
         const reason=paused?.reason;
-        const why=reason==='daily'?'daily limit':reason==='quota'?'rate limit':reason==='unavailable'?'unavailable':'temporarily unavailable';
+        const why=({daily:'daily limit',quota:'rate limit',unavailable:'model unavailable',timeout:'timed out',network:'connection failed',empty:'empty response',service:'HTTP 503',invalid:'invalid response',overload:'service busy'})[reason]||'temporarily unavailable';
         const wait=paused?.until?Math.max(1,Math.ceil((paused.until-Date.now())/1000)):0;
         failures.push(readableModel(reserve)+' '+why+(wait && reason!=='daily'?' (retry in '+wait+'s)':''));
       }
@@ -2086,8 +2115,8 @@
           assertRunCurrent(isCurrent);
           return {text,model:reserve,fallbackFrom:failedModel,fallbackReason:'unavailable'};
         }catch(failure){
-          if(!(isRateLimitError(failure)||isOverloadError(failure)||['empty','timeout','network'].includes(failure.type)))throw failure;
-          markModelCooldown(reserve,failure.fallbackReason||'overload',failure.retryMs);
+          if(!(isRateLimitError(failure)||isOverloadError(failure)||canTryNext(reserve,failure)))throw failure;
+          markModelCooldown(reserve,reserveFailure(failure),failure.retryMs);
           record(reserve,modelCooldown(reserve));
         }
       }
@@ -2421,11 +2450,12 @@
 
   function readableModel(model) {
     if (!model || typeof model !== 'string') return '';
+    if (model === LITE_BACKUP) return 'Flash-Lite 3.1';
     if (model === 'gemma-4-31b-it') return 'Gemma 4 31B';
     if (model === 'gemma-4-26b-a4b-it') return 'Gemma 4 26B';
     if (model === DIGEST_MODEL) return 'Helium';
     if (model === DEFAULT_MODEL) return 'Hydrogen';
-    if (model === FALLBACK_MODEL) return 'Flash-Lite';
+    if (model === FALLBACK_MODEL) return 'Flash-Lite 3.5';
     if (model === 'qwen-phone-summary' || model === 'qwen-phone-thread-v4') return 'Qwen 3.5 4B (on phone)';
     if (model === 'gemini-3.8-flash') return 'Gemini 3.8 Flash';
     if (model === 'gemini-4-neon') return 'Gemini 4 Neon';
@@ -2485,7 +2515,7 @@
   function buildPanel() {
     var panel = document.createElement('section');
     panel.id = 'rts-panel';
-    panel.dataset.rtsVersion = '1.1.95';
+    panel.dataset.rtsVersion = '1.1.96';
     panel.setAttribute('role', 'region');
     panel.setAttribute('aria-label', 'AI TL;DR of the discussion');
     panel.addEventListener('click', function (event) {
@@ -2724,9 +2754,10 @@
     }
     gmSet(KEY_API, next);
     if (next !== current) {
-      clearModelCooldown(DEFAULT_MODEL);
-    clearModelCooldown(DIGEST_MODEL);
-      clearModelCooldown('gemini-3.8-flash');
+      for(const id of [DEFAULT_MODEL,DIGEST_MODEL,FALLBACK_MODEL,'gemini-3.8-flash',...CLOUD_RESERVES]){
+        clearModelCooldown(id);
+        gmDelete('rts.nativeDaily.'+id);
+      }
     }
     return true;
   }
@@ -3290,7 +3321,7 @@
     box.className = 'rts-feed';
     box.id = 'rts-feed-' + postId;
     box.dataset.postId = postId;
-    box.dataset.rtsVersion = '1.1.95';
+    box.dataset.rtsVersion = '1.1.96';
     box.setAttribute('data-collapsed', 'false');
     var toggle = document.createElement('button');
     toggle.type = 'button';
@@ -5320,6 +5351,18 @@
     return result;
   }
 
+  function discussionBatch(cards,start,count) {
+    const batch=[];
+    let chars=0;
+    for(const c of cards.slice(start,start+count)){
+      const size=c.title.length+c.rows.reduce((n,r)=>n+r.text.length+90,0);
+      if(batch.length && chars+size>18500)break;
+      chars+=size;
+      batch.push(c);
+    }
+    return batch;
+  }
+
   async function buildCheckedBrief(posts,key,live,status,ask,prefix,force,onProgress,defaultModel) {
     var cards=homeEvidenceCards(posts), stories=[], bottoms=[], modelInfo={}, errors=[];
     var all=cards.slice(), reused=0, groupSize=10;
@@ -5376,8 +5419,9 @@
       if(!modelInfo.model || result.fallbackFrom)modelInfo={model:result.model,fallbackFrom:result.fallbackFrom,fallbackReason:result.fallbackReason};
       return result.text;
     }
-    for(var start=0; start<cards.length && live(); start+=groupSize) {
-      var batch=cards.slice(start,start+groupSize);
+    // Bound long batches without dropping any discussions or detaching child replies.
+    for(var start=0; start<cards.length && live(); start+=batch.length) {
+      var batch=discussionBatch(cards,start,groupSize);
       try {
         status('Reading discussions '+(start+1)+'–'+(start+batch.length)+' of '+cards.length+'…');
         var raw;
@@ -5500,7 +5544,7 @@
     var checkedView=Array.isArray(rec.checkedStories);
     if(summary && checkedView)renderCheckedDigest(summary,rec);
     else if(summary)summary.innerHTML=renderMarkdown(singleRecapList(homeView ? repairHomeDigestLabels(rec.markdown) : (rec.markdown || '')));
-    box.dataset.rtsVersion='1.1.95';
+    box.dataset.rtsVersion='1.1.96';
     var visibleThreads=checkedView && summary?new Set(Array.from(summary.querySelectorAll('a[href]'),function(a){return threadIdFromUrl(a.href);}).filter(Boolean)).size:0;
     var title = box.querySelector('.rts-title');
     if (title && homeView) {
@@ -5951,9 +5995,9 @@
         var result=await generateOnceOrRetryOverload(thread,key,model,system,feed,status,data,live);
         return {text:result,model:model,fallbackFrom:model===requested?'':requested,fallbackReason:model===requested?'':reason};
       }catch(err){
-        if(!(err.autoRetry || err.type==='quota' || isOverloadError(err)))throw err;
+        if(!(err.autoRetry || err.type==='quota' || isOverloadError(err) || canTryNext(model,err)))throw err;
         last=err;
-        reason=err.fallbackReason || 'overload';
+        reason=CLOUD_RESERVES.includes(model)?reserveFailure(err):err.fallbackReason || 'overload';
         if(reason==='daily')gmSet(dailyKey,nextPacificQuotaReset(Date.now()));
         markModelCooldown(model,reason,err.retryMs);
       }
@@ -6404,7 +6448,7 @@
 
   if (typeof globalThis !== 'undefined' && globalThis.__RTS_TEST__) {
     globalThis.__RTS__ = {
-      loadPublicSubCommentRows, rankedCommentCards, setNativeCommentSort, nativeRetryDelay,
+      loadPublicSubCommentRows, rankedCommentCards, setNativeCommentSort, nativeRetryDelay, discussionBatch,
       homeReplyEvidence, buildCheckedBrief, digestSchema, geminiRequestBody, readBrief, homeEvidenceCards, renderCheckedDigest, removeCitationDebris,
       DIGEST_MODEL: DIGEST_MODEL,
       DEFAULT_MODEL: DEFAULT_MODEL,
