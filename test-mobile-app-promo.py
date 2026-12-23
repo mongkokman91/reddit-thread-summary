@@ -48,14 +48,13 @@ with sync_playwright() as pw:
         page.locator("#page-action").tap()
         # Use actual touch events, not page.evaluate(scrollTo), so a lingering
         # full-screen backdrop or scroll lock also fails this smoke test.
+        before = page.evaluate("window.scrollY")
         cdp = context.new_cdp_session(page)
         cdp.send("Input.dispatchTouchEvent", {"type": "touchStart", "touchPoints": [{"x": 170, "y": 690}]})
         for y in (650, 590, 525, 460, 385, 300):
             cdp.send("Input.dispatchTouchEvent", {"type": "touchMove", "touchPoints": [{"x": 170, "y": y}]})
         cdp.send("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []})
-        page.wait_for_function("window.scrollY > 30")
-        page.evaluate("window.scrollTo(0,0)")
-        page.wait_for_function("window.scrollY === 0")
+        page.wait_for_function("(before) => window.scrollY > before + 30", arg=before, timeout=5000)
         cdp.detach()
 
     # A grouped title and SVG-only X inside a late-hydrating shadow portal,
