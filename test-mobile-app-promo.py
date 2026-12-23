@@ -44,6 +44,20 @@ with sync_playwright() as pw:
     page.add_init_script(script)
     page.goto(url)
 
+    def check_touch_navigation():
+        page.locator("#page-action").tap()
+        # Use actual touch events, not page.evaluate(scrollTo), so a lingering
+        # full-screen backdrop or scroll lock also fails this smoke test.
+        cdp = context.new_cdp_session(page)
+        cdp.send("Input.dispatchTouchEvent", {"type": "touchStart", "touchPoints": [{"x": 170, "y": 690}]})
+        for y in (650, 590, 525, 460, 385, 300):
+            cdp.send("Input.dispatchTouchEvent", {"type": "touchMove", "touchPoints": [{"x": 170, "y": y}]})
+        cdp.send("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []})
+        page.wait_for_function("window.scrollY > 30")
+        page.evaluate("window.scrollTo(0,0)")
+        page.wait_for_function("window.scrollY === 0")
+        cdp.detach()
+
     # A grouped title and SVG-only X inside a late-hydrating shadow portal,
     # exactly the narrow structure that v1.1.98 missed.
     page.evaluate("""() => {
@@ -86,7 +100,7 @@ with sync_playwright() as pw:
         window.popDialog = dialog;
     }""")
     page.wait_for_function("!window.popDialog.open && !window.popDialog.matches(':modal')")
-    page.locator("#page-action").click()
+    check_touch_navigation()
     assert page.evaluate("window.pageClicks") == 1
 
     # Non-dialog variant with its own scrim and an unimplemented icon control:
@@ -101,11 +115,11 @@ with sync_playwright() as pw:
         window.popCss = root;
     }""")
     page.wait_for_function("getComputedStyle(window.popCss).display === 'none'")
-    page.locator("#page-action").click()
+    check_touch_navigation()
     assert page.evaluate("window.pageClicks") == 2
     assert page.locator("#unrelated").is_visible()
     assert page.locator("#app-upsell-blocking-bottom-sheet-direct").is_visible()
     assert page.evaluate("window.opened") == 0
     assert page.evaluate("window.unrelated") == 0
-    print("PASS: mobile viewport, SVG dismissal, late shadow portal, reused X, native modal and scoped CSS fallback.")
+    print("PASS: mobile viewport, SVG dismissal, late shadow portal, reused X, native modal, scoped CSS fallback and usable touch scrolling.")
     browser.close()

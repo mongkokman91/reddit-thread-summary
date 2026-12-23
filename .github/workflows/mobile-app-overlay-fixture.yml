@@ -12,7 +12,7 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
-          fetch-depth: 2
+          fetch-depth: 3
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
         with:
           node-version: '24'
@@ -31,7 +31,7 @@ jobs:
         run: python test-mobile-app-promo.py
       - name: Prove previous version misses the mobile shape
         run: |
-          git show HEAD^:reddit-thread-summary.user.js > "$RUNNER_TEMP/prior-reddit.user.js"
+          git show 2e07a89eaa630d715cc5c0990e64683441d6b699:reddit-thread-summary.user.js > "$RUNNER_TEMP/prior-reddit.user.js"
           if python test-mobile-app-promo.py "$RUNNER_TEMP/prior-reddit.user.js" > "$RUNNER_TEMP/prior.log" 2>&1; then
             echo "Old script unexpectedly passed the targeted fixture"
             exit 1
