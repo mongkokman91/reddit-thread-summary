@@ -1,0 +1,41 @@
+name: Mobile app promotion fixture
+on:
+  push:
+    branches: [ci/mobile-app-overlay-fixture]
+permissions:
+  contents: read
+jobs:
+  fixture:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: '24'
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.12'
+      - name: Validate script and existing digest regression
+        run: |
+          node --check reddit-thread-summary.user.js
+          node --test digest.test.cjs
+      - name: Install Playwright and Chromium
+        run: |
+          python -m pip install --no-deps playwright==1.62.0 pyee==13.0.1 greenlet==3.5.5 typing-extensions==4.16.0
+          python -m playwright install --with-deps chromium
+      - name: Check mocked mobile sheets in Chromium
+        run: python test-mobile-app-promo.py
+      - name: Prove previous version misses the mobile shape
+        run: |
+          git show HEAD^:reddit-thread-summary.user.js > "$RUNNER_TEMP/prior-reddit.user.js"
+          if python test-mobile-app-promo.py "$RUNNER_TEMP/prior-reddit.user.js" > "$RUNNER_TEMP/prior.log" 2>&1; then
+            echo "Old script unexpectedly passed the targeted fixture"
+            exit 1
+          fi
+          grep -q 'TimeoutError.*Timeout 3000ms exceeded' "$RUNNER_TEMP/prior.log"
+          grep -q 'window.nativeCloses === 1 && window.popNative.hidden' "$RUNNER_TEMP/prior.log"
+          echo "v1.1.98 never dismissed the icon-only, split-title sheet in the mobile fixture"
