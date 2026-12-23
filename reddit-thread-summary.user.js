@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Reddit Thread Summary
 // @namespace    https://github.com/mongkokman91/reddit-thread-summary
-// @version      1.1.97
+// @version      1.1.98
 // @description  AI TL;DR at the top of a Reddit thread, plus a short AI recap under posts in feeds.
 // @author       mongkokman91
 // @license      MIT
@@ -6678,8 +6678,105 @@
     return;
   }
 
+
+  // Use Reddit's own dismiss control for the optional mobile app promotion.
+  // Hiding a modal outright can leave Reddit's backdrop and scroll lock active.
+  function installMobileAppPromoDismissal() {
+    if (!/^(www|m|sh|new)\.reddit\.com$/.test(location.hostname)) return;
+    const promoSelector = [
+      'xpromo-bottom-bar',
+      '#xpromo-bottom-sheet',
+      'shreddit-async-loader[bundlename="bottom_bar_xpromo"]',
+      'shreddit-async-loader[bundlename="app_selector"][paint-group="xpromo"]'
+    ].join(',');
+    const seen = new WeakSet();
+    const observer = new MutationObserver(schedule);
+    let framePending = false;
+    let retryTimer = 0;
+    let retryBudget = 0;
+    let hookedUrl = location.href;
+    let knownHomes = new WeakSet();
+    function watch(root) {
+      observer.observe(root, { childList: true, subtree: true, attributes: true,
+        attributeFilter: ['open', 'hidden', 'aria-label', 'role', 'id', 'bundlename', 'paint-group'] });
+    }
+    function deepElements(root) {
+      const elements = [];
+      function visit(node) {
+        if (node.nodeType === 1) {
+          elements.push(node);
+          if (node.shadowRoot) {
+            watch(node.shadowRoot);
+            visit(node.shadowRoot);
+          }
+        }
+        for (const child of node.children || []) visit(child);
+      }
+      visit(root);
+      return elements;
+    }
+    function scan() {
+      framePending = false;
+      if (hookedUrl !== location.href) {
+        hookedUrl = location.href;
+        knownHomes = new WeakSet();
+        retryBudget = 20;
+      }
+      const roots = new Set(document.querySelectorAll(promoSelector));
+      for (const tree of document.querySelectorAll('shreddit-experience-tree')) {
+        if (tree.shadowRoot) {
+          watch(tree.shadowRoot);
+          tree.shadowRoot.querySelectorAll(promoSelector).forEach(root => roots.add(root));
+        }
+      }
+      for (const root of roots) {
+        if (!knownHomes.has(root)) {
+          knownHomes.add(root);
+          retryBudget = 20;
+        }
+        const nodes = deepElements(root);
+        const exactTitle = nodes.some(el => {
+          const label = el.getAttribute('aria-label') || '';
+          const words = !el.children.length ? el.textContent.trim() : '';
+          return /^view in reddit app$/i.test(label.trim()) || /^view in reddit app$/i.test(words);
+        });
+        if (!exactTitle) continue;
+        const buttons = nodes.filter(el => el.matches('button,[role="button"]'));
+        const close = buttons.find(el => {
+          const label = (el.getAttribute('aria-label') || el.title || '').trim();
+          return /^(close|dismiss)( (this )?(dialog|banner|sheet|prompt|modal|popup))?$/i.test(label) ||
+            /^[×✕✖]$/.test(el.textContent.trim());
+        }) || buttons.find(el => el.id === 'secondary-button' &&
+          /^(continue in browser|not now)?$/i.test(el.textContent.trim()));
+        if (!close || close.matches(':disabled,[aria-disabled="true"]') || !close.getClientRects().length) continue;
+        if (!seen.has(close)) {
+          seen.add(close);
+          close.click();
+        }
+      }
+      if (!retryTimer && retryBudget > 0) {
+        retryBudget--;
+        retryTimer = setTimeout(() => {
+          retryTimer = 0;
+          schedule();
+        }, 400);
+      }
+    }
+    function schedule() {
+      if (framePending) return;
+      framePending = true;
+      requestAnimationFrame(scan);
+    }
+    watch(document);
+    retryBudget = 20;
+    window.addEventListener('popstate', schedule);
+    window.addEventListener('pageshow', schedule);
+    schedule();
+  }
+
   if (typeof document === 'undefined') return;
   if (window.top && window.top !== window.self) return;
+  installMobileAppPromoDismissal();
   installSentinelGuard();
   startFeedPaginationGuard();
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot, { once: true });
