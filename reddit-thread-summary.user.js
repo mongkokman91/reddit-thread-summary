@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Reddit Thread Summary
 // @namespace    https://github.com/mongkokman91/reddit-thread-summary
-// @version      1.1.98
+// @version      1.1.99
 // @description  AI TL;DR at the top of a Reddit thread, plus a short AI recap under posts in feeds.
 // @author       mongkokman91
 // @license      MIT
@@ -6679,87 +6679,160 @@
   }
 
 
-  // Use Reddit's own dismiss control for the optional mobile app promotion.
-  // Hiding a modal outright can leave Reddit's backdrop and scroll lock active.
+  // Suppress only Reddit's optional "View in Reddit App" promotion.
+  // Try the site's control first, then close its native dialog (if any), so
+  // the browser releases the backdrop and inert state before hiding the sheet.
   function installMobileAppPromoDismissal() {
     if (!/^(www|m|sh|new)\.reddit\.com$/.test(location.hostname)) return;
     const promoSelector = [
-      'xpromo-bottom-bar',
-      '#xpromo-bottom-sheet',
+      'xpromo-bottom-bar', '#xpromo-bottom-sheet',
+      '.configured-xpromo-bottom-sheet', '.configured-xpromo-bottom-sheet-v2'
+    ].join(',');
+    const loaderSelector = [
       'shreddit-async-loader[bundlename="bottom_bar_xpromo"]',
       'shreddit-async-loader[bundlename="app_selector"][paint-group="xpromo"]'
     ].join(',');
-    const seen = new WeakSet();
-    const observer = new MutationObserver(schedule);
+    const discoverySelector = [
+      'shreddit-experience-tree', 'faceplate-bottom-sheet', 'rpl-bottom-sheet',
+      'faceplate-portal', promoSelector, loaderSelector
+    ].join(',');
+    const trackedRoots = new WeakSet();
+    const attempts = new WeakMap();
+    const nativeClicks = new WeakMap();
+    const scanObserver = new MutationObserver(schedule);
     let framePending = false;
     let retryTimer = 0;
-    let retryBudget = 0;
+    let retryBudget = 20;
     let hookedUrl = location.href;
-    let knownHomes = new WeakSet();
+    let seenHosts = new WeakSet();
     function watch(root) {
-      observer.observe(root, { childList: true, subtree: true, attributes: true,
-        attributeFilter: ['open', 'hidden', 'aria-label', 'role', 'id', 'bundlename', 'paint-group'] });
+      if (!root || trackedRoots.has(root)) return;
+      trackedRoots.add(root);
+      scanObserver.observe(root, { childList: true, subtree: true, attributes: true, characterData: true,
+        attributeFilter: ['open', 'hidden', 'aria-label', 'aria-hidden', 'aria-disabled',
+          'role', 'id', 'class', 'bundlename', 'paint-group'] });
     }
-    function deepElements(root) {
-      const elements = [];
+    function composedElements(root) {
+      const items = [];
+      const visited = new Set();
       function visit(node) {
+        if (visited.has(node)) return;
+        visited.add(node);
         if (node.nodeType === 1) {
-          elements.push(node);
+          items.push(node);
           if (node.shadowRoot) {
             watch(node.shadowRoot);
             visit(node.shadowRoot);
           }
+          if (node.localName === 'slot') (node.assignedElements?.({flatten:true}) || []).forEach(visit);
         }
         for (const child of node.children || []) visit(child);
       }
       visit(root);
-      return elements;
+      return items;
+    }
+    function discover(root, matches, visited) {
+      if (visited.has(root)) return;
+      visited.add(root);
+      watch(root);
+      root.querySelectorAll(discoverySelector).forEach(host => {
+        if (host.matches(promoSelector + ',' + loaderSelector)) matches.add(host);
+        if (host.shadowRoot) discover(host.shadowRoot, matches, visited);
+      });
+    }
+    function normalized(value) { return String(value || '').replace(/\s+/g, ' ').trim(); }
+    function hasTitle(el) {
+      return /^view in reddit app$/i.test(normalized(el.getAttribute('aria-label'))) ||
+        /^view in reddit app$/i.test(normalized(el.textContent));
+    }
+    function visible(el) {
+      return el.isConnected && el.getClientRects().length > 0 &&
+        (!el.checkVisibility || el.checkVisibility({visibilityProperty:true}));
+    }
+    function opensApp(el) {
+      return /^(?:open|open (?:the )?(?:reddit )?app|view in reddit app)$/i.test(
+        normalized(el.getAttribute('aria-label') || el.textContent));
+    }
+    function isDismissControl(el) {
+      const label = normalized(el.getAttribute('aria-label') || el.getAttribute('title'));
+      const words = normalized(el.textContent);
+      if (opensApp(el)) return false;
+      if (/^(close|dismiss)( (?:(?:the|this) )?(?:(?:reddit )?app )?(?:dialog|banner|sheet|prompt|modal|popup|promotion))?$/i.test(label) ||
+          /^[x×✕✖✗]$/i.test(words) ||
+          /^(?:continue in (?:the )?browser|not now)$/i.test(label || words)) return true;
+      if (/^(?:close|dismiss)(?:-dialog|-bottom-sheet|-button)?$/i.test(el.getAttribute('slot') || '') ||
+          /^(?:close|dismiss)(?:-button|-dialog|-bottom-sheet|-app-promo)?$/i.test(el.getAttribute('data-testid') || '')) return true;
+      if (el.id === 'secondary-button' && !words && !label) return true;
+      // Current Reddit variants draw the X as an icon with no button text.
+      return composedElements(el).some(icon =>
+        /^(?:close(?:-outline|-fill)?|xmark|x-mark|dismiss)$/i.test(
+          icon.getAttribute('icon-name') || icon.getAttribute('data-icon') || icon.getAttribute('name') || '') ||
+        (icon.localName === 'use' && /#(?:close(?:-outline|-fill)?|xmark|x-mark|dismiss)$/i.test(
+          icon.getAttribute('href') || icon.getAttribute('xlink:href') || '')));
     }
     function scan() {
       framePending = false;
       if (hookedUrl !== location.href) {
         hookedUrl = location.href;
-        knownHomes = new WeakSet();
+        seenHosts = new WeakSet();
         retryBudget = 20;
       }
-      const roots = new Set(document.querySelectorAll(promoSelector));
-      for (const tree of document.querySelectorAll('shreddit-experience-tree')) {
-        if (tree.shadowRoot) {
-          watch(tree.shadowRoot);
-          tree.shadowRoot.querySelectorAll(promoSelector).forEach(root => roots.add(root));
-        }
+      const roots = new Set();
+      discover(document, roots, new Set());
+      // Include nested promo wrappers even when the loader first matched in a
+      // higher shadow root. Process the actual sheet before its loader.
+      for (const root of Array.from(roots)) {
+        for (const node of composedElements(root)) if (node.matches(promoSelector)) roots.add(node);
       }
-      for (const root of roots) {
-        if (!knownHomes.has(root)) {
-          knownHomes.add(root);
-          retryBudget = 20;
+      for (const root of Array.from(roots).reverse()) {
+        if (!seenHosts.has(root)) {
+          seenHosts.add(root);
+          retryBudget = Math.max(retryBudget, 20);
         }
-        const nodes = deepElements(root);
-        const exactTitle = nodes.some(el => {
-          const label = el.getAttribute('aria-label') || '';
-          const words = !el.children.length ? el.textContent.trim() : '';
-          return /^view in reddit app$/i.test(label.trim()) || /^view in reddit app$/i.test(words);
-        });
-        if (!exactTitle) continue;
+        if (!root.isConnected) continue;
+        const nodes = composedElements(root);
+        const titles = nodes.filter(hasTitle);
+        if (!titles.length) continue;
         const buttons = nodes.filter(el => el.matches('button,[role="button"]'));
-        const close = buttons.find(el => {
-          const label = (el.getAttribute('aria-label') || el.title || '').trim();
-          return /^(close|dismiss)( (this )?(dialog|banner|sheet|prompt|modal|popup))?$/i.test(label) ||
-            /^[×✕✖]$/.test(el.textContent.trim());
-        }) || buttons.find(el => el.id === 'secondary-button' &&
-          /^(continue in browser|not now)?$/i.test(el.textContent.trim()));
-        if (!close || close.matches(':disabled,[aria-disabled="true"]') || !close.getClientRects().length) continue;
-        if (!seen.has(close)) {
-          seen.add(close);
-          close.click();
+        const close = buttons.find(el => isDismissControl(el) &&
+          !el.matches(':disabled,[aria-disabled="true"]') && visible(el));
+        const cta = nodes.find(el => el.matches('button,[role="button"],a[href]') &&
+          opensApp(el) && !hasTitle(el) && visible(el));
+        if (!close && !cta && !titles.some(visible)) {
+          attempts.delete(root);
+          continue;
         }
+        const now = Date.now();
+        let state = attempts.get(root);
+        if (!state || state.close !== close) {
+          state = { from:now, close };
+          attempts.set(root,state);
+          retryBudget = Math.max(retryBudget, 3);
+        }
+        if (close) {
+          const previous = nativeClicks.get(close);
+          if (previous == null || (now - previous >= 200 && now - state.from <= 450)) {
+            nativeClicks.set(close, now);
+            close.click();
+            retryBudget = Math.max(retryBudget, 3);
+            // Native dismissal is allowed to remove the entire host.
+            if (!root.isConnected || (!visible(close) && (!cta || !visible(cta)))) continue;
+          }
+        }
+        // A bare loader is not UI to hide. Require a known optional promo
+        // sheet and a still-visible Open CTA, not an unrelated dialog or wall.
+        if (!root.matches(promoSelector) || !cta || now - state.from < 450) continue;
+        const dialog = nodes.find(el => el.localName === 'dialog' && el.open &&
+          typeof el.close === 'function' && composedElements(el).some(hasTitle));
+        if (dialog) dialog.close();
+        if (visible(cta)) root.style.setProperty('display', 'none', 'important');
       }
       if (!retryTimer && retryBudget > 0) {
         retryBudget--;
         retryTimer = setTimeout(() => {
           retryTimer = 0;
           schedule();
-        }, 400);
+        }, 250);
       }
     }
     function schedule() {
@@ -6768,7 +6841,6 @@
       requestAnimationFrame(scan);
     }
     watch(document);
-    retryBudget = 20;
     window.addEventListener('popstate', schedule);
     window.addEventListener('pageshow', schedule);
     schedule();
