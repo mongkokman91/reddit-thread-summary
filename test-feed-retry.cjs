@@ -6,9 +6,14 @@ const match = /function showFeedError\([\s\S]*?\n  }/.exec(source);
 assert.ok(match);
 function node() { return {children:[], handlers:{}, appendChild(v){this.children.push(v)}, addEventListener(k,v){this.handlers[k]=v}}; }
 const body = node(); const card = {querySelector:s=>s==='.rts-feed-body'?body:null};
-const show = vm.runInNewContext('('+match[0]+')',{document:{createElement:node}});
+let writer;
+const show = vm.runInNewContext('('+match[0]+')',{
+  document:{createElement:node},
+  setRecapWriter(box, model){ assert.equal(box, card); writer = model; }
+});
 let retried = 0;
 show(card,'Reddit is temporarily unavailable',()=>retried++);
+assert.equal(writer,'','an error clears the previous recap writer');
 assert.equal(body.children[0].textContent,'Reddit is temporarily unavailable');
 assert.equal(body.children[1].textContent,'Try again');
 body.children[1].handlers.click({preventDefault(){},stopPropagation(){}});

@@ -80,7 +80,7 @@ const b64Markdown = [
 async function main(){
   assert.equal(api.DEFAULT_MODEL,defaultModel);
   assert.equal(api.FALLBACK_MODEL,'gemini-3.5-flash-lite');
-  assert.match(api.SYSTEM_PROMPT,/one list for everything worth knowing/);
+  assert.match(api.SYSTEM_PROMPT,/Give the evidence in distinct bullets below/);
   assert.doesNotMatch(api.SYSTEM_PROMPT,/three to five|never omit|smallThread/i);
 
   // The real UI action with the real cache path and no requests.
@@ -91,7 +91,8 @@ async function main(){
   const fromLegacy=summaryEl.innerHTML;
   assert.equal(panel.dataset.state,'ready');
   assert.equal(listCount(fromLegacy),1);
-  assert.equal(itemCount(fromLegacy),13);
+  // A trailing plain sentence continues its prior bullet; the detail still renders.
+  assert.equal(itemCount(fromLegacy),12);
   assert.equal(calls.length,0);
   assert.doesNotMatch(fromLegacy,/Actionable takeaways|key themes/i);
   assert.equal((fromLegacy.match(/Used C\$18 not C\$28\./g)||[]).length,1);
@@ -109,7 +110,8 @@ async function main(){
     await api.runSummary(postId,{force:true});
     assert.equal(panel.dataset.state,'ready');
     assert.equal(listCount(summaryEl.innerHTML),1);
-    assert.equal(itemCount(summaryEl.innerHTML),13);
+    assert.equal(itemCount(summaryEl.innerHTML),12);
+    assert.match(summaryEl.innerHTML,/Only use the model that has a rear plate/);
     assert.match(summaryEl.innerHTML,/<code>u\/alice<\/code>/);
     assert.doesNotMatch(summaryEl.innerHTML,/unknown_user/);
     assert.match(summaryEl.innerHTML,/a commenter/);
@@ -117,7 +119,7 @@ async function main(){
     const request=calls.filter(c=>c.method==='POST').at(-1);
     assert.match(request.url,/gemini-4-hydrogen:generateContent$/);
     const body=JSON.parse(request.data);
-    assert.match(body.systemInstruction.parts[0].text,/as many bullets as the useful, distinct details require/);
+    assert.match(body.systemInstruction.parts[0].text,/distinct bullets below.*no generic introduction, number of bullets/i);
     assert.doesNotMatch(body.contents[0].parts[0].text,/smallThread/);
     assert.match(body.contents[0].parts[0].text,/Allowed usernames:/);
   }
@@ -128,7 +130,8 @@ async function main(){
   const feedBody=elem();
   api.fillFeedBox({querySelector:()=>feedBody},feed);
   assert.equal(listCount(feedBody.innerHTML),1);
-  assert.equal(itemCount(feedBody.innerHTML),13);
+  assert.equal(itemCount(feedBody.innerHTML),12);
+  assert.match(feedBody.innerHTML,/Only use the model that has a rear plate/);
   assert.match(feedBody.children[0].textContent,/Written by Hydrogen/);
   assert.equal(api.compactForFeed(storedFull.markdown),storedFull.markdown);
   assert.equal(api.prepareFeedSummary('- ### one\n\n- two\n- three\n- four',[],null).split('\n').length,4);
